@@ -12,7 +12,7 @@ readme = "README.md"
 keywords = ["video-generation", "diffusion", "cuda", "minimax", "candle"]
 categories = ["multimedia::video", "science", "command-line-utilities"]
 # the crate is the engine and the binary; model weights are never part of it
-include = ["/src/", "/assets/tokenizer.json", "/configs/", "/ui/dist/", "/build.rs", "/README.md", "/LICENSE"]
+include = ["/src/", "/assets/tokenizer.json", "/configs/", "/ui/dist/", "/build.rs", "/install.sh", "/README.md", "/LICENSE"]
 
 [lib]
 name = "h3_rs"

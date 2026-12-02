@@ -336,6 +336,21 @@
 
 ## API 接口与极速上手
 
+### 0. 统一硬件自适应一键安装脚本（推荐：覆盖 Pascal `sm_61+` / Ampere `sm_80+` / Apple Silicon MLX）
+直接使用仓库根目录的 [`install.sh`](install.sh)。脚本会自动识别系统架构与 NVIDIA 显卡 Compute Capability、匹配本机 `nvcc` 版本写入 `CUDARC_CUDA_VERSION`，并在 `cc < 80`（如 GTX 1070 `sm_61`）自动切换为 `--no-default-features --features cuda,serve`（启用 `__dp4a` INT8 + F32 Online-Softmax），在 `cc >= 80`（如 RTX 3070 `sm_86`）自动启用 `cuda,flash-attn,serve`，同时支持配置外置模型软链防止塞满根目录：
+```bash
+# 自动检测本机硬件并安装 h3 + server_9411 至 ~/.local/bin
+./install.sh --models-dir /mnt/4tbs/models
+
+# 仅预检硬件与编译特性，不执行编译
+./install.sh --dry-run
+
+# 手动指定架构编译 (如 86 或 61)
+./install.sh --cap 86 --prefix /usr/local
+./install.sh --cap 61 --models-dir /mnt/4tbs/models
+```
+GTX 1070 (`sm_61`) 实测优化报告见 [docs/SM61_GTX1070_OPT_REPORT.md](docs/SM61_GTX1070_OPT_REPORT.md)。
+
 ### 1. 编译纯静态二进制文件
 ```bash
 cargo build --release --bin server_9412

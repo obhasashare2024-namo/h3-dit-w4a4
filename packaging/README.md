@@ -1,7 +1,9 @@
 # Packaging
 
-One package, `h3-rs`, carrying the `h3` binary. Linux x86_64 packages use CUDA 13 and require an NVIDIA
-GPU (Ampere or newer). Apple Silicon archives use MLX on macOS 15+. Both require `ffmpeg` and the ComfyUI MiniMax H3 model files. The `packages`,
+One package, `h3-rs`, carrying the `h3` and `server_9411` binaries. Source builds via [`install.sh`](../install.sh)
+auto-detect NVIDIA GPUs from Pascal (`sm_61`, using `__dp4a` INT8 + F32 online-softmax attention without
+`flash-attn`) through Ampere/Ada/Hopper (`sm_80+` with `flash-attn`), as well as Apple Silicon (`aarch64-apple-darwin` MLX).
+Prebuilt Linux x86_64 release packages target CUDA `sm_80+` unless built from source with `./install.sh`. Both require `ffmpeg` and the ComfyUI MiniMax H3 model files. The `packages`,
 `homebrew`, `apt` and `pacman` jobs in [`.github/workflows/release.yml`](../.github/workflows/release.yml) substitute
 the `@VERSION@`, `@SHA_*@`, `@ARCH@` and `@ARCHIVE_PREFIX@` placeholders with the tag's version and the checksums of
 the archives that release just built, then publish the result. None of the definitions compiles the project: they

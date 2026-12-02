@@ -333,6 +333,21 @@ Fitting the 3s (49k), 5s (80k), and 8s (121k) data revealed:
 
 ## API Reference & Quick Start
 
+### 0. Unified Hardware-Adaptive Installer (Recommended: Pascal `sm_61+` / Ampere `sm_80+` / Apple Silicon MLX)
+Use the single repo-root [`install.sh`](install.sh) installer. It auto-detects your OS/GPU, matches `CUDARC_CUDA_VERSION` to the installed `nvcc`, selects `--no-default-features --features cuda,serve` on `cc < 80` (`sm_61` GTX 1070 / `sm_75` Turing) or `--features cuda,flash-attn,serve` on `cc >= 80` (`sm_80+` RTX 30xx/40xx), builds both `h3` and `server_9411`, and optionally symlinks an external ComfyUI model root so `/` never fills up:
+```bash
+# Auto-detect hardware and install into ~/.local/bin
+./install.sh --models-dir /mnt/4tbs/models
+
+# Inspect detected GPU / toolkit / features without compiling
+./install.sh --dry-run
+
+# Explicit override for Ampere sm_86 or Pascal sm_61
+./install.sh --cap 86 --prefix /usr/local
+./install.sh --cap 61 --models-dir /mnt/4tbs/models
+```
+For GTX 1070 (`sm_61`) optimization details, see [docs/SM61_GTX1070_OPT_REPORT.md](docs/SM61_GTX1070_OPT_REPORT.md).
+
 ### 1. Build Single Binary
 ```bash
 cargo build --release --bin server_9412

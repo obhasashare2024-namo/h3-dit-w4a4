@@ -318,6 +318,20 @@ WebLLM Farm のリサーチャー（`rc001` - Claude Sonnet 5.5 および `sp001
 
 ## API リファレンス & クイックスタート
 
+### 0. 統合ハードウェア自動適応インストーラ（推奨：Pascal `sm_61+` / Ampere `sm_80+` / Apple Silicon MLX）
+リポジトリ直下の [`install.sh`](install.sh) は、OS・GPU アーキテクチャおよび `nvcc` バージョン（`CUDARC_CUDA_VERSION`）を自動検出し、`cc < 80`（GTX 1070 `sm_61` 等）では `--no-default-features --features cuda,serve`（`__dp4a` INT8 + F32 Online-Softmax）、`cc >= 80`（RTX 3070 `sm_86` 等）では `cuda,flash-attn,serve` を自動選択して `h3` / `server_9411` をビルド・導入します：
+```bash
+# 自動検出して ~/.local/bin へインストール（外部モデルディレクトリをシンボリックリンク）
+./install.sh --models-dir /mnt/4tbs/models
+
+# ビルド前に検出結果・フィーチャー構成を確認
+./install.sh --dry-run
+
+# Compute Capability を明示指定する場合 (86 / 61)
+./install.sh --cap 86 --prefix /usr/local
+./install.sh --cap 61 --models-dir /mnt/4tbs/models
+```
+
 ### 1. 単一静的バイナリのビルド
 ```bash
 cargo build --release --bin server_9412
