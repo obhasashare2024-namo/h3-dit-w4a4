@@ -51,7 +51,8 @@ fn main() -> Result<()> {
     let aud = read_h3lt_tensor(&mut f, &dev)?.context("missing audio tensor")?;
     println!("    Audio Latent shape: {:?}, dtype: {:?}", aud.dims(), aud.dtype());
 
-    let vae_path = "/mnt/R2D/models/minimax_h3_audio_vae_fp32.safetensors";
+    let vae_path_owned = args.get(3).cloned().unwrap_or_else(|| "/mnt/R2D/models/minimax_h3_audio_vae_fp32.safetensors".to_string());
+    let vae_path = vae_path_owned.as_str();
     println!("[2] Loading Audio VAE from: {vae_path}...");
     let avae = AudioVae::load(vae_path, &dev)?;
 

@@ -62,7 +62,7 @@ fn main() -> Result<()> {
     let mut mem = MemoryConfig::default();
     mem.vae_resident = false;      // stream blocks from host to ensure 0 VRAM blowout
     mem.vae_tile_batch = 1;        // tile batch 1
-    mem.vae_dtype = "f16".into();  // FP16
+    mem.vae_dtype = std::env::var("H3_VAE_DTYPE").unwrap_or_else(|_| "f16".into());  // FP16
     mem.offload = h3_rs::weights::Placement::Ram;
 
     let t0 = Instant::now();

@@ -413,6 +413,24 @@ fn attention_2d_online_lse(
     let bk_env = std::env::var("H3_ATTN_BK").ok().and_then(|v| v.parse::<usize>().ok());
     let bq = bq_env.unwrap_or_else(|| if dev.is_cuda() { 512usize } else { 256usize }).min(sq);
     let bk = bk_env.unwrap_or(1024usize).min(1024usize).min(sk);
+
+    let dp4a_mode = std::env::var("H3_ATTN_DP4A").unwrap_or_else(|_| "auto".to_string());
+    let mode_tr = dp4a_mode.trim();
+    if !matches!(mode_tr, "0" | "false" | "off")
+        && d % 4 == 0
+        && crate::kernels::dp4a_attn_supported(dev)
+    {
+        if (mode_tr.is_empty() || mode_tr == "flash" || mode_tr == "1" || mode_tr == "auto") && d == 128 {
+            return Ok(crate::kernels::flash_attn_dp4a_d128_lse(
+                q, k, v, scale, causal, window, q_global_offset, k_global_offset, full_sq, full_sk,
+            )?);
+        }
+        let quant_pv = mode_tr == "2";
+        return Ok(crate::kernels::attention_2d_online_dp4a_lse(
+            q, k, v, scale, causal, window, q_global_offset, k_global_offset, full_sq, full_sk,
+            bq, bk, quant_pv,
+        )?);
+    }
     let causal_shift = full_sk as isize - full_sq as isize;
 
     let want_fused_softmax = match std::env::var("H3_FUSED_SOFTMAX") {
@@ -847,8 +865,13 @@ mod tests {
     }
 
     #[cfg(feature = "cuda")]
+    static CUDA_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(feature = "cuda")]
     #[test]
     fn test_k6_fused_softmax_parity_and_bench() -> Result<()> {
+        let _guard = CUDA_ENV_LOCK.lock().unwrap();
+        std::env::set_var("H3_ATTN_DP4A", "0");
         let Ok(dev) = Device::new_cuda(0) else { return Ok(()); };
         if let Device::Cuda(c) = &dev {
             let (regs, local_bytes) = crate::kernels::online_softmax_update_f32_stats(c)?;
@@ -886,9 +909,9 @@ mod tests {
             }
         }
         // 2. Microbenchmark on real 1-group DiT shape: [1, 8439, 7, 128] (4 repeats)
-        let q = Tensor::randn(0.0f32, 1.0, (1, 8439, 7, 128), &dev)?;
-        let k = Tensor::randn(0.0f32, 1.0, (1, 8439, 7, 128), &dev)?;
-        let v = Tensor::randn(0.0f32, 1.0, (1, 8439, 7, 128), &dev)?;
+        let q = Tensor::randn(0.0f32, 1.0, (1, 8439, 42, 128), &dev)?;
+        let k = Tensor::randn(0.0f32, 1.0, (1, 8439, 42, 128), &dev)?;
+        let v = Tensor::randn(0.0f32, 1.0, (1, 8439, 42, 128), &dev)?;
         let sync = || -> Result<()> {
             dev.synchronize()?;
             Ok(())
@@ -910,8 +933,89 @@ mod tests {
         sync()?;
         let dt_fs = t1.elapsed().as_secs_f64() / 3.0;
         std::env::remove_var("H3_FUSED_SOFTMAX");
+        std::env::remove_var("H3_ATTN_DP4A");
         println!("[bench 1x8439x7x128] baseline_2d={dt_base:.4}s fused_softmax={dt_fs:.4}s speedup={:.2}x", dt_base / dt_fs);
 
+
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn test_k7_dp4a_attn_parity_and_bench() -> Result<()> {
+        let _guard = CUDA_ENV_LOCK.lock().unwrap();
+        let Ok(dev) = Device::new_cuda(0) else { return Ok(()); };
+        if !crate::kernels::dp4a_attn_supported(&dev) {
+            println!("[test_k7] skipped: not cc 61..74");
+            return Ok(());
+        }
+        let scale = 1.0 / (128.0f32).sqrt();
+        // 1. Accuracy parity across GQA/MHA, odd sizes (not mult of 4), causal, window, heavy K channel outliers
+        for &(sq, sk, hq, hkv, causal, win, qg, kg, fsq, fsk) in &[
+            (67usize, 135usize, 4usize, 2usize, false, None, 0usize, 0usize, 67usize, 135usize),
+            (300, 1100, 7, 7, false, None, 0, 0, 300, 1100),
+            (300, 2300, 4, 2, true, Some(400), 10, 5, 310, 2305),
+        ] {
+            let off = Tensor::randn(0.0f32, 3.0, (1, 1, hkv, 128), &dev)?.broadcast_as((1, sk, hkv, 128))?;
+            let q = Tensor::randn(0.0f32, 1.0, (1, sq, hq, 128), &dev)?;
+            let k = (Tensor::randn(0.0f32, 1.0, (1, sk, hkv, 128), &dev)? + off)?;
+            let v = Tensor::randn(0.0f32, 1.0, (1, sk, hkv, 128), &dev)?;
+
+            std::env::set_var("H3_ATTN_DP4A", "0");
+            let (o0, l0) = attention_2d_online_lse(&q, &k, &v, scale, causal, win, qg, kg, fsq, fsk)?;
+            std::env::set_var("H3_ATTN_DP4A", "flash");
+            let (of, lf) = attention_2d_online_lse(&q, &k, &v, scale, causal, win, qg, kg, fsq, fsk)?;
+            std::env::set_var("H3_ATTN_DP4A", "qk");
+            let (o1, _) = attention_2d_online_lse(&q, &k, &v, scale, causal, win, qg, kg, fsq, fsk)?;
+            std::env::remove_var("H3_ATTN_DP4A");
+
+            let (ef, cf) = err_stats(&of, &o0)?;
+            let (e1, c1) = err_stats(&o1, &o0)?;
+            let (el, _) = err_stats(&lf, &l0)?;
+            println!("[test_k7 sq={sq} sk={sk} h={hq}/{hkv} causal={causal}] flash_dp4a: cos={cf:.6} rel={ef:.4} lse_rel={el:.4} | qk_i8: cos={c1:.6} rel={e1:.4}");
+            assert!(cf > 0.998, "flash_dp4a cos too low: {cf}");
+            assert!(c1 > 0.998, "qk_i8 cos too low: {c1}");
+        }
+
+        // 1b. Fully-masked window guard (must return exact 0.0 and -inf LSE, zero NaNs)
+        {
+            let qm = Tensor::randn(0.0f32, 1.0, (1, 64, 2, 128), &dev)?;
+            let km = Tensor::randn(0.0f32, 1.0, (1, 64, 2, 128), &dev)?;
+            let vm = Tensor::randn(0.0f32, 1.0, (1, 64, 2, 128), &dev)?;
+            std::env::set_var("H3_ATTN_DP4A", "flash");
+            let (om, lm) = attention_2d_online_lse(&qm, &km, &vm, scale, false, Some(32), 200, 0, 300, 300)?;
+            std::env::remove_var("H3_ATTN_DP4A");
+            let zeros = Tensor::zeros((1, 64, 2, 128), DType::F32, &dev)?;
+            let (err0, _) = err_stats(&om, &zeros)?;
+            assert!(err0 == 0.0, "flash_dp4a masked empty expected 0.0, got {err0}");
+            let lv = lm.flatten_all()?.to_vec1::<f32>()?;
+            assert!(lv.iter().all(|&x| x == f32::NEG_INFINITY), "flash_dp4a masked empty expected -inf LSE");
+        }
+
+        // 2. Microbenchmark on DiT 1-group shape [1, 8439, 7, 128] with realistic K outliers
+        let off = Tensor::randn(0.0f32, 3.0, (1, 1, 42, 128), &dev)?.broadcast_as((1, 8439, 42, 128))?;
+        let q = Tensor::randn(0.0f32, 1.0, (1, 8439, 42, 128), &dev)?;
+        let k = (Tensor::randn(0.0f32, 1.0, (1, 8439, 42, 128), &dev)? + off)?;
+        let v = Tensor::randn(0.0f32, 1.0, (1, 8439, 42, 128), &dev)?;
+
+        let mut refs = None;
+        for m in ["0", "qk", "flash"] {
+            std::env::set_var("H3_ATTN_DP4A", m);
+            let o = attention_fallback(&q, &k, &v, scale, false)?;
+            dev.synchronize()?;
+            let t0 = std::time::Instant::now();
+            for _ in 0..3 { let _ = attention_fallback(&q, &k, &v, scale, false)?; }
+            dev.synchronize()?;
+            let dt = t0.elapsed().as_secs_f64() / 3.0;
+            if let Some(ref r) = refs {
+                let (e, c) = err_stats(&o, r)?;
+                println!("[bench 1x8439x42x128 mode={m}] {dt:.4}s (cos={c:.6} rel={e:.4})");
+            } else {
+                println!("[bench 1x8439x42x128 mode={m}] {dt:.4}s (baseline)");
+                refs = Some(o);
+            }
+        }
+        std::env::remove_var("H3_ATTN_DP4A");
         Ok(())
     }
 }

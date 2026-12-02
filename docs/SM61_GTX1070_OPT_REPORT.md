@@ -15,3 +15,11 @@
 - **Toggles**:
   - `H3_INT8=auto` (default on `cc 61..79` when `F32`, `K%4==0`, `N%4==0`), `H3_INT8=0` reverts to F32 `dequant_i8 + cuBLAS`, `H3_INT8=1` errors on incompatible shapes/dtypes.
   - `H3_MMQ=0` remains opt-in (`H3_MMQ=1` enables Pascal `__dp4a` GGUF with FP16 row-scale normalization against `65504` overflow; note `fl2va_pruned-Q2_K` is non-HyperFlow and requires `>= 20` steps rather than 6).
+
+## v11 Update: Fused Register-Tiled Pascal `__dp4a` FlashAttention (`flash_attn_dp4a_d128`)
+- **Microbenchmark (`[1, 8439, 42, 128]`, heavy K channel outliers)**:
+  - F32 `online_softmax_update_f32`: `0.6004 s` (`2.61 TF`)
+  - **`flash_attn_dp4a_d128` (`H3_ATTN_DP4A=auto` on `cc 61..74` when `d == 128`)**: **`0.1747 s`** (`~9.22 TF` peak kernel), **`3.44x` speedup**, `cos = 0.999875`, `rel = 0.0036`, zero global `S`/`P` DRAM traffic, `regs = 128`, `local = 0` bytes.
+- **6-Step 3s `768x448` E2E DiT (`int8_convrot`, `--vram-blocks 6 --ram-blocks 41`, `H3_FUSED_ROT=0`)**:
+  - **`276.57 s` total (`46.10 s/step`, `44.72–45.05 s` forward)** — **`1.67x` over v10 (`76.19 s/step`)**, **`3.17x` over F32 golden (`145.93 s/step`)**, **`5.61x` over `v9` (`258.45 s/step`)**, peak VRAM **`3704 MiB / 8192 MiB`** (leaving >4.2 GB free VRAM).
+  - Frame PSNR vs F32 golden (`f01..f05`): `41.83 / 36.97 / 28.65 / 29.89 / 29.38 dB`, sharp facial portrait & smooth motion (`diff_rms = 11.56..19.18`), WAV `rms = 0.18878`, `peak = 0.94998`, `clip = 0.000%`.

@@ -1961,6 +1961,740 @@ extern "C" __global__ void online_softmax_update_f32(
     }
 }
 
+
+extern "C" __global__ void k_mean_bshd_f32(
+    const float* __restrict__ K,
+    float* __restrict__ k_mean,
+    int B, int Sk, int Hkv, int D
+) {
+    int total_cols = B * Hkv * D;
+    __shared__ float ssum[256];
+    for (int col = blockIdx.x; col < total_cols; col += gridDim.x) {
+        int bh = col / D;
+        int d = col - bh * D;
+        int b = bh / Hkv;
+        int h = bh - b * Hkv;
+        const float* base = K + ((size_t)b * Sk * Hkv + h) * D + d;
+        size_t stride = (size_t)Hkv * D;
+        float acc = 0.0f;
+        for (int s = threadIdx.x; s < Sk; s += blockDim.x) {
+            acc += base[(size_t)s * stride];
+        }
+        ssum[threadIdx.x] = acc;
+        __syncthreads();
+        for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
+            if (threadIdx.x < off) ssum[threadIdx.x] += ssum[threadIdx.x + off];
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) {
+            k_mean[col] = (Sk > 0) ? (ssum[0] / (float)Sk) : 0.0f;
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void quant_bshd_to_bhsd_i8(
+    const float* __restrict__ X,
+    const float* __restrict__ k_mean,
+    signed char* __restrict__ out_i8,
+    float* __restrict__ out_scale,
+    float* __restrict__ out_qbias,
+    int B, int S, int H, int Hkv, int D, int S_pad,
+    int subtract_mean, int compute_bias, float attn_scale
+) {
+    int warp_global = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int total_warps = B * H * S;
+    if (warp_global >= total_warps) return;
+    int lane = threadIdx.x & 31;
+    int s = warp_global % S;
+    int bh = warp_global / S;
+    int b = bh / H;
+    int h = bh - b * H;
+    int rep = H / Hkv;
+    int hkv = h / rep;
+
+    const float* xrow = X + (((size_t)b * S + s) * H + h) * D;
+    const float* mrow = k_mean ? (k_mean + ((size_t)b * Hkv + hkv) * D) : nullptr;
+    signed char* yrow = out_i8 + ((size_t)bh * S_pad + s) * D;
+
+    float amax = 0.0f;
+    float bias_part = 0.0f;
+    for (int d = lane; d < D; d += 32) {
+        float xv = xrow[d];
+        float mv = mrow ? mrow[d] : 0.0f;
+        if (compute_bias) bias_part += xv * mv;
+        if (subtract_mean) xv -= mv;
+        amax = fmaxf(amax, fabsf(xv));
+    }
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+        if (compute_bias) bias_part += __shfl_xor_sync(0xffffffff, bias_part, off);
+    }
+    float sc = fmaxf(amax * (1.0f / 127.0f), 1e-20f);
+    float inv = 1.0f / sc;
+    for (int d = lane; d < D; d += 32) {
+        float xv = xrow[d];
+        if (subtract_mean && mrow) xv -= mrow[d];
+        int q = __float2int_rn(xv * inv);
+        q = max(-127, min(127, q));
+        yrow[d] = (signed char)q;
+    }
+    if (lane == 0) {
+        out_scale[(size_t)bh * S + s] = sc;
+        if (compute_bias && out_qbias) {
+            out_qbias[(size_t)bh * S + s] = bias_part * attn_scale;
+        }
+        if (s == S - 1 && S_pad > S) {
+            for (int sp = S; sp < S_pad; ++sp) {
+                signed char* prow = out_i8 + ((size_t)bh * S_pad + sp) * D;
+                for (int d = 0; d < D; ++d) prow[d] = 0;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void quant_v_tile_bhsd_i8(
+    const float* __restrict__ V,
+    signed char* __restrict__ v_i8,
+    float* __restrict__ v_scale,
+    int B, int Sk, int Hkv, int D,
+    int k0, int nk, int nk_pad
+) {
+    int total_vecs = B * Hkv * D;
+    __shared__ float smax[256];
+    for (int vec = blockIdx.x; vec < total_vecs; vec += gridDim.x) {
+        int bh = vec / D;
+        int d = vec - bh * D;
+        int b = bh / Hkv;
+        int h = bh - b * Hkv;
+        const float* base = V + ((size_t)b * Sk * Hkv + h) * D + d;
+        size_t stride = (size_t)Hkv * D;
+
+        float amax = 0.0f;
+        for (int j = threadIdx.x; j < nk; j += blockDim.x) {
+            amax = fmaxf(amax, fabsf(base[(size_t)(k0 + j) * stride]));
+        }
+        smax[threadIdx.x] = amax;
+        __syncthreads();
+        for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
+            if (threadIdx.x < off) smax[threadIdx.x] = fmaxf(smax[threadIdx.x], smax[threadIdx.x + off]);
+            __syncthreads();
+        }
+        float sc = fmaxf(smax[0] * (1.0f / 127.0f), 1e-20f);
+        float inv = 1.0f / sc;
+        if (threadIdx.x == 0) v_scale[vec] = sc;
+
+        signed char* out = v_i8 + (size_t)vec * nk_pad;
+        for (int j = threadIdx.x; j < nk_pad; j += blockDim.x) {
+            if (j < nk) {
+                float val = base[(size_t)(k0 + j) * stride];
+                int q = __float2int_rn(val * inv);
+                out[j] = (signed char)max(-127, min(127, q));
+            } else {
+                out[j] = 0;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void online_softmax_i32_update(
+    const int* __restrict__ s_i32,    // [B*H, nq_pad, nk_pad]
+    const float* __restrict__ q_scale,// [B*H, Sq]
+    const float* __restrict__ k_scale,// [B*Hkv, Sk]
+    const float* __restrict__ q_bias, // [B*H, Sq] (already multiplied by attn_scale)
+    float* __restrict__ m_arr,        // [B*H, nq]
+    float* __restrict__ l_arr,        // [B*H, nq]
+    float* __restrict__ acc,          // [B*H, nq, d]
+    float* __restrict__ p_f32_out,    // [B*H, nq, nk] when quant_p == 0
+    signed char* __restrict__ p_i8_out, // [B*H, nq_pad, nk_pad] when quant_p != 0
+    float* __restrict__ p_scale_out,  // [B*H, nq] when quant_p != 0
+    long long total_rows,
+    int H, int Hkv, int nq, int nq_pad, int nk, int nk_pad, int Sq, int Sk, int d,
+    float scale,
+    long long q_g_lo, long long k_g_lo, int q0, int k0,
+    int causal, long long causal_shift, long long window, int quant_p
+) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float NEG_INF = __int_as_float((int)0xff800000);
+
+    __shared__ float sm_buf[8];
+    __shared__ int   sm_any[8];
+    __shared__ float sh_m_new;
+    __shared__ float sh_rm;
+    __shared__ float sh_alpha;
+    __shared__ int   sh_row_any;
+
+    int rep = H / Hkv;
+    for (long long r = blockIdx.x; r < total_rows; r += (long long)gridDim.x) {
+        int bh = (int)(r / (long long)nq);
+        int i = (int)(r - (long long)bh * nq);
+        int b = bh / H;
+        int h = bh - b * H;
+        int hkv = h / rep;
+        int bh_kv = b * Hkv + hkv;
+
+        long long qi = q_g_lo + (long long)i;
+        const int* srow = s_i32 + ((size_t)bh * nq_pad + i) * (size_t)nk_pad;
+        float q_sc_eff = q_scale[(size_t)bh * Sq + q0 + i] * scale;
+        float q_b = q_bias ? q_bias[(size_t)bh * Sq + q0 + i] : 0.0f;
+        const float* ks_row = k_scale + (size_t)bh_kv * Sk + k0;
+
+        float vals[4];
+        unsigned int vmask = 0u;
+        float rm = NEG_INF;
+        bool local_any = false;
+
+        #pragma unroll
+        for (int k_idx = 0; k_idx < 4; ++k_idx) {
+            int j = tid + k_idx * 256;
+            if (j < nk) {
+                long long kj = k_g_lo + (long long)j;
+                bool vis = !(causal && kj > qi + causal_shift)
+                        && !(window >= 0 && (kj + window < qi || kj > qi + window));
+                float sv = vis ? ((float)srow[j] * (q_sc_eff * ks_row[j]) + q_b) : NEG_INF;
+                vals[k_idx] = sv;
+                if (vis) {
+                    vmask |= (1u << k_idx);
+                    local_any = true;
+                    if (sv > rm) rm = sv;
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            float o = __shfl_xor_sync(0xffffffff, rm, off);
+            if (o > rm) rm = o;
+        }
+        unsigned int w_ballot = __ballot_sync(0xffffffff, local_any);
+        if (lane == 0) {
+            sm_buf[warp] = rm;
+            sm_any[warp] = (w_ballot != 0u) ? 1 : 0;
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            float bm = (tid < 8 && sm_any[tid]) ? sm_buf[tid] : NEG_INF;
+            int bany = (tid < 8) ? sm_any[tid] : 0;
+            #pragma unroll
+            for (int off = 4; off >= 1; off >>= 1) {
+                float o = __shfl_xor_sync(0xffffffff, bm, off);
+                if (o > bm) bm = o;
+                bany |= __shfl_xor_sync(0xffffffff, bany, off);
+            }
+            if (tid == 0) {
+                sh_row_any = bany;
+                sh_rm = bm;
+                if (bany) {
+                    float m_old = m_arr[r];
+                    float m_new = (m_old == NEG_INF || bm > m_old) ? bm : m_old;
+                    float alpha = (m_old == NEG_INF) ? 0.0f : expf(m_old - m_new);
+                    m_arr[r] = m_new;
+                    sh_m_new = m_new;
+                    sh_alpha = alpha;
+                } else {
+                    sh_m_new = NEG_INF;
+                    sh_alpha = 1.0f;
+                }
+            }
+        }
+        __syncthreads();
+
+        float l_part = 0.0f;
+        if (sh_row_any) {
+            float m_new = sh_m_new;
+            float alpha = sh_alpha;
+            float p_inv = 0.0f;
+            if (quant_p) {
+                float p_max = expf(sh_rm - m_new);
+                float p_sc = fmaxf(p_max * (1.0f / 127.0f), 1e-30f);
+                p_inv = (p_max > 0.0f) ? (127.0f / p_max) : 0.0f;
+                if (tid == 0) p_scale_out[r] = p_sc;
+            }
+            #pragma unroll
+            for (int k_idx = 0; k_idx < 4; ++k_idx) {
+                int j = tid + k_idx * 256;
+                if (j < nk) {
+                    float pv = (vmask & (1u << k_idx)) ? expf(vals[k_idx] - m_new) : 0.0f;
+                    l_part += pv;
+                    if (quant_p) {
+                        int q = __float2int_rn(pv * p_inv);
+                        p_i8_out[((size_t)bh * nq_pad + i) * (size_t)nk_pad + j] = (signed char)max(0, min(127, q));
+                    } else {
+                        p_f32_out[r * (size_t)nk + j] = pv;
+                    }
+                } else if (quant_p && j < nk_pad) {
+                    p_i8_out[((size_t)bh * nq_pad + i) * (size_t)nk_pad + j] = 0;
+                }
+            }
+            for (int di = tid; di < d; di += 256) {
+                acc[r * (long long)d + di] *= alpha;
+            }
+        } else {
+            if (quant_p && tid == 0) p_scale_out[r] = 0.0f;
+            #pragma unroll
+            for (int k_idx = 0; k_idx < 4; ++k_idx) {
+                int j = tid + k_idx * 256;
+                if (quant_p) {
+                    if (j < nk_pad) p_i8_out[((size_t)bh * nq_pad + i) * (size_t)nk_pad + j] = 0;
+                } else {
+                    if (j < nk) p_f32_out[r * (size_t)nk + j] = 0.0f;
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            l_part += __shfl_xor_sync(0xffffffff, l_part, off);
+        }
+        if (lane == 0) sm_buf[warp] = l_part;
+        __syncthreads();
+
+        if (warp == 0) {
+            float bs = (tid < 8) ? sm_buf[tid] : 0.0f;
+            #pragma unroll
+            for (int off = 4; off >= 1; off >>= 1) {
+                bs += __shfl_xor_sync(0xffffffff, bs, off);
+            }
+            if (tid == 0 && sh_row_any) {
+                l_arr[r] = l_arr[r] * sh_alpha + bs;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void acc_add_i32_scaled(
+    float* __restrict__ acc,          // [bh_total, nq, d]
+    const int* __restrict__ c_i32,    // [bh_total, nq_pad, d]
+    const float* __restrict__ p_scale,// [bh_total, nq]
+    const float* __restrict__ v_scale,// [B*Hkv, d]
+    int bh_total, int H, int Hkv, int nq, int nq_pad, int d
+) {
+    size_t total = (size_t)bh_total * nq * d;
+    int rep = H / Hkv;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (size_t)blockDim.x * gridDim.x) {
+        int di = (int)(idx % (size_t)d);
+        size_t r = idx / (size_t)d;
+        int bh = (int)(r / (size_t)nq);
+        int i = (int)(r - (size_t)bh * nq);
+        int b = bh / H;
+        int h = bh - b * H;
+        int bh_kv = b * Hkv + (h / rep);
+        int cv = c_i32[((size_t)bh * nq_pad + i) * (size_t)d + di];
+        acc[idx] += (float)cv * p_scale[r] * v_scale[(size_t)bh_kv * d + di];
+    }
+}
+
+
+extern "C" __global__ void fa_k_mean_bshd(
+    const float* __restrict__ K, float* __restrict__ k_mean,
+    int B, int Sk, int Hkv, int D
+) {
+    int total = B * Hkv * D;
+    __shared__ float ssum[256];
+    for (int col = blockIdx.x; col < total; col += gridDim.x) {
+        int bh = col / D, d = col - bh * D;
+        int b = bh / Hkv, h = bh - b * Hkv;
+        const float* base = K + ((size_t)b * Sk * Hkv + h) * D + d;
+        size_t stride = (size_t)Hkv * D;
+        float acc = 0.0f;
+        for (int s = threadIdx.x; s < Sk; s += blockDim.x) acc += base[(size_t)s * stride];
+        ssum[threadIdx.x] = acc;
+        __syncthreads();
+        for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
+            if (threadIdx.x < off) ssum[threadIdx.x] += ssum[threadIdx.x + off];
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) k_mean[col] = (Sk > 0) ? (ssum[0] / (float)Sk) : 0.0f;
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void fa_quant_qk_bshd(
+    const float* __restrict__ X, const float* __restrict__ k_mean,
+    signed char* __restrict__ out_i8, float* __restrict__ out_scale, float* __restrict__ out_qbias,
+    int B, int S, int H, int Hkv, int D, int S_pad,
+    int subtract_mean, int compute_bias, float attn_scale
+) {
+    int wg = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int tot = B * H * S;
+    if (wg >= tot) return;
+    int lane = threadIdx.x & 31;
+    int s = wg % S, bh = wg / S;
+    int b = bh / H, h = bh - b * H;
+    int hkv = h / (H / Hkv);
+
+    const float* xr = X + (((size_t)b * S + s) * H + h) * D;
+    const float* mr = k_mean ? (k_mean + ((size_t)b * Hkv + hkv) * D) : nullptr;
+    signed char* yr = out_i8 + ((size_t)bh * S_pad + s) * D;
+
+    float v[4];
+    float amax = 0.0f;
+    float bias_part = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int d = lane + i * 32;
+        float x = xr[d];
+        float mv = mr ? mr[d] : 0.0f;
+        if (compute_bias) bias_part += x * mv;
+        if (subtract_mean) x -= mv;
+        v[i] = x;
+        amax = fmaxf(amax, fabsf(x));
+    }
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+        if (compute_bias) bias_part += __shfl_xor_sync(0xffffffff, bias_part, off);
+    }
+    float sc = fmaxf(amax * (1.0f / 127.0f), 1e-20f);
+    float inv = 1.0f / sc;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int d = lane + i * 32;
+        int q = max(-127, min(127, __float2int_rn(v[i] * inv)));
+        yr[d] = (signed char)q;
+    }
+    if (lane == 0) {
+        out_scale[(size_t)bh * S + s] = sc;
+        if (compute_bias && out_qbias) {
+            out_qbias[(size_t)bh * S + s] = bias_part * attn_scale;
+        }
+        if (s == S - 1 && S_pad > S) {
+            for (int sp = S; sp < S_pad; ++sp) {
+                signed char* pr = out_i8 + ((size_t)bh * S_pad + sp) * D;
+                for (int d = 0; d < D; ++d) pr[d] = 0;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void fa_quant_v_tiles64(
+    const float* __restrict__ V,
+    signed char* __restrict__ v_i8,
+    float* __restrict__ v_scale,
+    int B, int Sk, int Hkv, int num_bc
+) {
+    int bh_bc = blockIdx.x;
+    if (bh_bc >= B * Hkv * num_bc) return;
+    int bc_idx = bh_bc % num_bc;
+    int bh = bh_bc / num_bc;
+    int b = bh / Hkv;
+    int h = bh - b * Hkv;
+    int d = threadIdx.x;
+    int k0 = bc_idx * 64;
+
+    const float* base = V + ((size_t)b * Sk * Hkv + h) * 128 + d;
+    size_t stride = (size_t)Hkv * 128;
+
+    float vals[64];
+    float amax = 0.0f;
+    for (int j = 0; j < 64; ++j) {
+        int kj = k0 + j;
+        float vv = (kj < Sk) ? base[(size_t)kj * stride] : 0.0f;
+        vals[j] = vv;
+        amax = fmaxf(amax, fabsf(vv));
+    }
+    float sc = fmaxf(amax * (1.0f / 127.0f), 1e-20f);
+    float inv = 1.0f / sc;
+    v_scale[(size_t)bh_bc * 128 + d] = sc;
+
+    signed char* out = v_i8 + ((size_t)bh_bc * 128 + d) * 64;
+    int* out_i = (int*)out;
+    for (int j4 = 0; j4 < 16; ++j4) {
+        int j = j4 * 4;
+        int q0 = max(-127, min(127, __float2int_rn(vals[j + 0] * inv))) & 0xff;
+        int q1 = max(-127, min(127, __float2int_rn(vals[j + 1] * inv))) & 0xff;
+        int q2 = max(-127, min(127, __float2int_rn(vals[j + 2] * inv))) & 0xff;
+        int q3 = max(-127, min(127, __float2int_rn(vals[j + 3] * inv))) & 0xff;
+        out_i[j4] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    }
+}
+
+__device__ __forceinline__ int fa_dp4a_s8(int a, int b, int c) {
+    int r;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    return r;
+}
+__device__ __forceinline__ float fa_ex2_approx(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+flash_attn_dp4a_d128(
+    const signed char* __restrict__ Q8,
+    const float* __restrict__ Qs,
+    const float* __restrict__ Qbias,
+    const signed char* __restrict__ K8,
+    const float* __restrict__ Ks,
+    const signed char* __restrict__ V8,
+    const float* __restrict__ Vs,
+    float* __restrict__ O,
+    float* __restrict__ LSE,
+    int B, int Hq, int Hkv, int Sq, int Sk, int Sq_pad, int Sk_pad, int num_bc,
+    float scale_log2,
+    int causal, long long causal_shift, long long window, long long q_g_lo, long long k_g_lo
+) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int ty = lane >> 4;   // 0..1
+    const int tx = lane & 15;   // 0..15
+
+    const int q_block = blockIdx.x;
+    const int bh = blockIdx.y;
+    const int b = bh / Hq;
+    const int hq = bh - b * Hq;
+    const int hkv = hq / (Hq / Hkv);
+    const int bh_kv = b * Hkv + hkv;
+    const int q_base = q_block * 64;
+    if (q_base >= Sq) return;
+
+    __shared__ __align__(16) signed char sm_Q[64 * 144];
+    __shared__ __align__(16) signed char sm_K[64 * 144];
+    __shared__ __align__(16) signed char sm_V[128 * 80];
+    __shared__ __align__(16) signed char sm_P[64 * 80];
+    __shared__ float sm_kscale[64];
+    __shared__ float sm_vscale[128];
+    __shared__ float sm_pscale[64];
+
+    const float NEG_INF = __int_as_float((int)0xff800000);
+
+    {
+        const int4* Q4 = (const int4*)(Q8 + ((size_t)bh * Sq_pad + q_base) * 128);
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            int idx = tid + p * 256;
+            int r = idx >> 3;
+            int c16 = idx & 7;
+            *(int4*)(sm_Q + r * 144 + c16 * 16) = (q_base + r < Sq) ? Q4[r * 8 + c16] : make_int4(0, 0, 0, 0);
+        }
+    }
+
+    float q_sc[4];
+    float m_run[4], l_run[4];
+    float o_acc[4][8];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        int qr = q_base + warp * 8 + ty + r * 2;
+        q_sc[r] = (qr < Sq) ? (Qs[(size_t)bh * Sq + qr] * scale_log2) : 0.0f;
+        m_run[r] = NEG_INF;
+        l_run[r] = 0.0f;
+        #pragma unroll
+        for (int di = 0; di < 8; ++di) o_acc[r][di] = 0.0f;
+    }
+    __syncthreads();
+
+    int q_end_row = min(q_base + 63, Sq - 1);
+    long long qg_lo_b = q_g_lo + (long long)q_base;
+    long long qg_hi_b = q_g_lo + (long long)q_end_row;
+    long long k_min_local = 0;
+    long long k_max_local = (long long)Sk - 1;
+    if (window >= 0) {
+        long long wlo = qg_lo_b - window - k_g_lo;
+        if (wlo > k_min_local) k_min_local = wlo;
+        long long whi = qg_hi_b + window - k_g_lo;
+        if (whi < k_max_local) k_max_local = whi;
+    }
+    if (causal) {
+        long long chi = qg_hi_b + causal_shift - k_g_lo;
+        if (chi < k_max_local) k_max_local = chi;
+    }
+    int bc_lo = (k_min_local <= 0) ? 0 : (int)(k_min_local / 64);
+    int bc_hi = (k_max_local < 0) ? -1 : (int)(min(k_max_local, (long long)(Sk - 1)) / 64);
+
+    for (int bc = bc_lo; bc <= bc_hi; ++bc) {
+        int k_base = bc * 64;
+        {
+            const int4* K4 = (const int4*)(K8 + ((size_t)bh_kv * Sk_pad + k_base) * 128);
+            const int4* V4 = (const int4*)(V8 + ((size_t)bh_kv * num_bc + bc) * 128 * 64);
+            #pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                int idx = tid + p * 256;
+                int r = idx >> 3;
+                int c16 = idx & 7;
+                *(int4*)(sm_K + r * 144 + c16 * 16) = (k_base + r < Sk) ? K4[r * 8 + c16] : make_int4(0, 0, 0, 0);
+                int vd = idx >> 2;
+                int vk16 = idx & 3;
+                *(int4*)(sm_V + vd * 80 + vk16 * 16) = V4[idx];
+            }
+            if (tid < 64) sm_kscale[tid] = (k_base + tid < Sk) ? Ks[(size_t)bh_kv * Sk + k_base + tid] : 0.0f;
+            if (tid < 128) sm_vscale[tid] = Vs[((size_t)bh_kv * num_bc + bc) * 128 + tid];
+        }
+        __syncthreads();
+
+        int s_acc[4][4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) s_acc[r][c] = 0;
+        }
+        #pragma unroll 8
+        for (int k16 = 0; k16 < 8; ++k16) {
+            int4 qv[4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                qv[r] = *(const int4*)(sm_Q + (warp * 8 + ty + r * 2) * 144 + k16 * 16);
+            }
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                int kc = tx + c * 16;
+                int4 kv = *(const int4*)(sm_K + kc * 144 + k16 * 16);
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    s_acc[r][c] = fa_dp4a_s8(qv[r].x, kv.x, s_acc[r][c]);
+                    s_acc[r][c] = fa_dp4a_s8(qv[r].y, kv.y, s_acc[r][c]);
+                    s_acc[r][c] = fa_dp4a_s8(qv[r].z, kv.z, s_acc[r][c]);
+                    s_acc[r][c] = fa_dp4a_s8(qv[r].w, kv.w, s_acc[r][c]);
+                }
+            }
+        }
+
+        float alphas[4];
+        const bool fast_unmasked = (!causal) && (window < 0) && (k_base + 63 < Sk);
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            int sm_row = warp * 8 + ty + r * 2;
+            int qr = q_base + sm_row;
+            float sc_r = q_sc[r];
+            float sv[4];
+            float rm = NEG_INF;
+            unsigned int vmask = 0u;
+            bool local_any = false;
+
+            if (fast_unmasked) {
+                bool qv_ok = (qr < Sq);
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    float val = qv_ok ? ((float)s_acc[r][c] * sc_r * sm_kscale[tx + c * 16]) : NEG_INF;
+                    sv[c] = val;
+                    if (qv_ok) {
+                        vmask |= (1u << c);
+                        local_any = true;
+                        if (val > rm) rm = val;
+                    }
+                }
+            } else {
+                long long qi = q_g_lo + (long long)qr;
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    int kc = k_base + tx + c * 16;
+                    long long kj = k_g_lo + (long long)kc;
+                    bool vis = (qr < Sq) && (kc < Sk)
+                        && !(causal && kj > qi + causal_shift)
+                        && !(window >= 0 && (kj + window < qi || kj > qi + window));
+                    float val = vis ? ((float)s_acc[r][c] * sc_r * sm_kscale[tx + c * 16]) : NEG_INF;
+                    sv[c] = val;
+                    if (vis) {
+                        vmask |= (1u << c);
+                        local_any = true;
+                        if (val > rm) rm = val;
+                    }
+                }
+            }
+            rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 8));
+            rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 4));
+            rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 2));
+            rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 1));
+            unsigned int any_i = local_any ? 1u : 0u;
+            any_i |= __shfl_xor_sync(0xffffffff, any_i, 8);
+            any_i |= __shfl_xor_sync(0xffffffff, any_i, 4);
+            any_i |= __shfl_xor_sync(0xffffffff, any_i, 2);
+            any_i |= __shfl_xor_sync(0xffffffff, any_i, 1);
+            bool had_tile = (any_i != 0u);
+
+            float m_old = m_run[r];
+            float m_new = had_tile ? ((m_old == NEG_INF || rm > m_old) ? rm : m_old) : m_old;
+            float alpha = (!had_tile || m_old == NEG_INF) ? (had_tile ? 0.0f : 1.0f) : fa_ex2_approx(m_old - m_new);
+            alphas[r] = alpha;
+            m_run[r] = m_new;
+
+            float p_max = had_tile ? fa_ex2_approx(rm - m_new) : 0.0f;
+            float p_sc = fmaxf(p_max * (1.0f / 127.0f), 1e-30f);
+            float p_inv = (p_max > 0.0f) ? (127.0f / p_max) : 0.0f;
+            if (tx == 0) sm_pscale[sm_row] = had_tile ? p_sc : 0.0f;
+
+            float lp = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                int kc_local = tx + c * 16;
+                float pv = (vmask & (1u << c)) ? fa_ex2_approx(sv[c] - m_new) : 0.0f;
+                lp += pv;
+                int q = max(0, min(127, __float2int_rn(pv * p_inv)));
+                sm_P[sm_row * 80 + kc_local] = (signed char)q;
+            }
+            lp += __shfl_xor_sync(0xffffffff, lp, 8);
+            lp += __shfl_xor_sync(0xffffffff, lp, 4);
+            lp += __shfl_xor_sync(0xffffffff, lp, 2);
+            lp += __shfl_xor_sync(0xffffffff, lp, 1);
+            l_run[r] = l_run[r] * alpha + lp;
+        }
+        __syncthreads();
+
+        int pv_acc[4][8];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            #pragma unroll
+            for (int di = 0; di < 8; ++di) pv_acc[r][di] = 0;
+        }
+        #pragma unroll 4
+        for (int k16 = 0; k16 < 4; ++k16) {
+            int4 pv[4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                pv[r] = *(const int4*)(sm_P + (warp * 8 + ty + r * 2) * 80 + k16 * 16);
+            }
+            #pragma unroll
+            for (int di = 0; di < 8; ++di) {
+                int d_idx = tx + di * 16;
+                int4 vv = *(const int4*)(sm_V + d_idx * 80 + k16 * 16);
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    pv_acc[r][di] = fa_dp4a_s8(pv[r].x, vv.x, pv_acc[r][di]);
+                    pv_acc[r][di] = fa_dp4a_s8(pv[r].y, vv.y, pv_acc[r][di]);
+                    pv_acc[r][di] = fa_dp4a_s8(pv[r].z, vv.z, pv_acc[r][di]);
+                    pv_acc[r][di] = fa_dp4a_s8(pv[r].w, vv.w, pv_acc[r][di]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            int sm_row = warp * 8 + ty + r * 2;
+            float psc = sm_pscale[sm_row];
+            float al = alphas[r];
+            #pragma unroll
+            for (int di = 0; di < 8; ++di) {
+                int d_idx = tx + di * 16;
+                o_acc[r][di] = o_acc[r][di] * al + (float)pv_acc[r][di] * (psc * sm_vscale[d_idx]);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        int qr = q_base + warp * 8 + ty + r * 2;
+        if (qr < Sq) {
+            float inv_l = (l_run[r] > 1e-38f) ? (1.0f / l_run[r]) : 0.0f;
+            float* orow = O + (((size_t)b * Sq + qr) * Hq + hq) * 128;
+            #pragma unroll
+            for (int di = 0; di < 8; ++di) orow[tx + di * 16] = o_acc[r][di] * inv_l;
+            if (LSE && tx == 0) {
+                float qb = Qbias ? Qbias[(size_t)bh * Sq + qr] : 0.0f;
+                LSE[(size_t)bh * Sq + qr] = (l_run[r] > 1e-38f)
+                    ? (m_run[r] * 0.69314718056f + logf(l_run[r]) + qb)
+                    : NEG_INF;
+            }
+        }
+    }
+}
+
 "#;
 
 fn resolve_nvrtc_arch(dev: &candle_core::CudaDevice) -> Result<(String, i32)> {
@@ -3854,6 +4588,618 @@ pub fn sgemm_strided_batched_add_f32(a: &Tensor, b: &Tensor, c_inout: &Tensor) -
         }
         _ => candle_core::bail!("sgemm_strided_batched_add_f32: cuda only"),
     }
+}
+
+/// Returns true when the CUDA device supports fast Pascal/Turing __dp4a attention (cc 61..74).
+pub fn dp4a_attn_supported(dev: &candle_core::Device) -> bool {
+    let candle_core::Device::Cuda(_) = dev else { return false; };
+    crate::attn8::arch_of_device(dev).map(|(_, cc)| use_dp4a_gemm(cc)).unwrap_or(false)
+}
+
+/// Fused register-tiled Pascal `__dp4a` FlashAttention for `head_dim == 128` (`sm_61..74`).
+/// Zero intermediate `S`/`P` global DRAM round-trips; returns `(out_f32 [B, Sq, Hq, 128], lse_f32 [B, Hq, Sq, 1])`.
+#[allow(clippy::too_many_arguments)]
+pub fn flash_attn_dp4a_d128_lse(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f32,
+    causal: bool,
+    window: Option<usize>,
+    q_global_offset: usize,
+    k_global_offset: usize,
+    full_sq: usize,
+    full_sk: usize,
+) -> Result<(Tensor, Tensor)> {
+    use candle_core::cuda_backend::cudarc::driver::{DevicePtr, DevicePtrMut};
+
+    let (b, sq, hq, d) = q.dims4()?;
+    let (bk_d, sk, hkv, dk) = k.dims4()?;
+    let (bv_d, sv, hv, dv) = v.dims4()?;
+    if d != 128 || dk != 128 || dv != 128 || b != bk_d || b != bv_d || sk != sv || hkv != hv || hkv == 0 || hq % hkv != 0 {
+        candle_core::bail!("flash_attn_dp4a_d128 expects d=128 matching shapes: q={:?}, k={:?}, v={:?}", q.dims(), k.dims(), v.dims());
+    }
+    let dev_wrap = q.device();
+    if sq == 0 || sk == 0 {
+        let out = Tensor::zeros((b, sq, hq, d), DType::F32, dev_wrap)?;
+        let lse = Tensor::full(f32::NEG_INFINITY, (b, hq, sq, 1), dev_wrap)?;
+        return Ok((out, lse));
+    }
+
+    let q_f32 = q.to_dtype(DType::F32)?.contiguous()?;
+    let k_f32 = k.to_dtype(DType::F32)?.contiguous()?;
+    let v_f32 = v.to_dtype(DType::F32)?.contiguous()?;
+
+    let candle_core::Device::Cuda(cdev) = dev_wrap.clone() else {
+        candle_core::bail!("flash_attn_dp4a_d128 requires CUDA");
+    };
+    let stream = cdev.cuda_stream();
+    let ptx = ptx_for(&cdev)?;
+
+    let sq_pad = (sq + 63) & !63;
+    let sk_pad = (sk + 63) & !63;
+    let num_bc = sk.div_ceil(64);
+    let bh_q = b * hq;
+    let bh_kv = b * hkv;
+    let scale_log2 = scale * std::f32::consts::LOG2_E;
+    let causal_shift = full_sk as isize - full_sq as isize;
+
+    let mut k_mean = unsafe { cdev.alloc::<f32>(bh_kv * 128)? };
+    let mut q_i8 = unsafe { cdev.alloc::<u8>(bh_q * sq_pad * 128)? };
+    let mut q_sc = unsafe { cdev.alloc::<f32>(bh_q * sq)? };
+    let mut q_bias = unsafe { cdev.alloc::<f32>(bh_q * sq)? };
+    let mut k_i8 = unsafe { cdev.alloc::<u8>(bh_kv * sk_pad * 128)? };
+    let mut k_sc = unsafe { cdev.alloc::<f32>(bh_kv * sk)? };
+    let mut v_i8 = unsafe { cdev.alloc::<u8>(bh_kv * num_bc * 128 * 64)? };
+    let mut v_sc = unsafe { cdev.alloc::<f32>(bh_kv * num_bc * 128)? };
+
+    let out = Tensor::zeros((b, sq, hq, 128), DType::F32, dev_wrap)?;
+    let lse = Tensor::full(f32::NEG_INFINITY, (b, hq, sq, 1), dev_wrap)?;
+
+    let (bi, sqi, ski, hqi, hkvi, di, sqpi, skpi, nbci) = (
+        b as i32, sq as i32, sk as i32, hq as i32, hkv as i32, 128i32,
+        sq_pad as i32, sk_pad as i32, num_bc as i32,
+    );
+
+    {
+        let (st_k, lk) = k_f32.storage_and_layout();
+        let (st_q, lq) = q_f32.storage_and_layout();
+        let (Storage::Cuda(ck), Storage::Cuda(cq)) = (&*st_k, &*st_q) else { unreachable!() };
+        let kp_in = dev_ptr(ck, lk)?;
+        let qp_in = dev_ptr(cq, lq)?;
+        {
+            let f_km = cdev.get_or_load_custom_func("fa_k_mean_bshd", MODULE, ptx)?;
+            let (kmp, _) = k_mean.device_ptr_mut(&stream);
+            let mut b1 = f_km.builder();
+            b1.arg(&kp_in).arg(&kmp).arg(&bi).arg(&ski).arg(&hkvi).arg(&di);
+            unsafe { b1.launch(LaunchConfig { grid_dim: ((bh_kv * 128).min(65535) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+        }
+        {
+            let f_qk = cdev.get_or_load_custom_func("fa_quant_qk_bshd", MODULE, ptx)?;
+            let (kmp, _) = k_mean.device_ptr(&stream);
+            let (ki8p, _) = k_i8.device_ptr_mut(&stream);
+            let (kscp, _) = k_sc.device_ptr_mut(&stream);
+            let null_bias: u64 = 0;
+            let (sub1, cmp0, z0) = (1i32, 0i32, 0.0f32);
+            let mut bk = f_qk.builder();
+            bk.arg(&kp_in).arg(&kmp).arg(&ki8p).arg(&kscp).arg(&null_bias)
+              .arg(&bi).arg(&ski).arg(&hkvi).arg(&hkvi).arg(&di).arg(&skpi)
+              .arg(&sub1).arg(&cmp0).arg(&z0);
+            unsafe { bk.launch(LaunchConfig { grid_dim: ((bh_kv * sk).div_ceil(8).max(1) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+
+            let (qi8p, _) = q_i8.device_ptr_mut(&stream);
+            let (qscp, _) = q_sc.device_ptr_mut(&stream);
+            let (qbp, _) = q_bias.device_ptr_mut(&stream);
+            let (sub0, cmp1) = (0i32, 1i32);
+            let mut bq = f_qk.builder();
+            bq.arg(&qp_in).arg(&kmp).arg(&qi8p).arg(&qscp).arg(&qbp)
+              .arg(&bi).arg(&sqi).arg(&hqi).arg(&hkvi).arg(&di).arg(&sqpi)
+              .arg(&sub0).arg(&cmp1).arg(&scale);
+            unsafe { bq.launch(LaunchConfig { grid_dim: ((bh_q * sq).div_ceil(8).max(1) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+        }
+    }
+    drop(q_f32);
+    drop(k_f32);
+    drop(k_mean);
+
+    {
+        let (st_v, lv) = v_f32.storage_and_layout();
+        let Storage::Cuda(cv) = &*st_v else { unreachable!() };
+        let vp_in = dev_ptr(cv, lv)?;
+        let f_qv = cdev.get_or_load_custom_func("fa_quant_v_tiles64", MODULE, ptx)?;
+        let (vi8p, _) = v_i8.device_ptr_mut(&stream);
+        let (vscp, _) = v_sc.device_ptr_mut(&stream);
+        let mut bv = f_qv.builder();
+        bv.arg(&vp_in).arg(&vi8p).arg(&vscp).arg(&bi).arg(&ski).arg(&hkvi).arg(&nbci);
+        unsafe { bv.launch(LaunchConfig { grid_dim: ((bh_kv * num_bc).max(1) as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+    }
+    drop(v_f32);
+
+    {
+        let f_fa = cdev.get_or_load_custom_func("flash_attn_dp4a_d128", MODULE, ptx)?;
+        let (qi8p, _) = q_i8.device_ptr(&stream);
+        let (qscp, _) = q_sc.device_ptr(&stream);
+        let (qbp, _) = q_bias.device_ptr(&stream);
+        let (ki8p, _) = k_i8.device_ptr(&stream);
+        let (kscp, _) = k_sc.device_ptr(&stream);
+        let (vi8p, _) = v_i8.device_ptr(&stream);
+        let (vscp, _) = v_sc.device_ptr(&stream);
+        let (st_o, lo) = out.storage_and_layout();
+        let (st_l, ll) = lse.storage_and_layout();
+        let (Storage::Cuda(co), Storage::Cuda(cl)) = (&*st_o, &*st_l) else { unreachable!() };
+        let op = dev_ptr(co, lo)?;
+        let lp = dev_ptr(cl, ll)?;
+        let causal_i = if causal { 1i32 } else { 0i32 };
+        let cs_l = causal_shift as i64;
+        let win_l = window.map(|w| w as i64).unwrap_or(-1i64);
+        let (qg_l, kg_l) = (q_global_offset as i64, k_global_offset as i64);
+
+        let mut bf = f_fa.builder();
+        bf.arg(&qi8p).arg(&qscp).arg(&qbp)
+          .arg(&ki8p).arg(&kscp).arg(&vi8p).arg(&vscp)
+          .arg(&op).arg(&lp)
+          .arg(&bi).arg(&hqi).arg(&hkvi).arg(&sqi).arg(&ski).arg(&sqpi).arg(&skpi).arg(&nbci)
+          .arg(&scale_log2).arg(&causal_i).arg(&cs_l).arg(&win_l).arg(&qg_l).arg(&kg_l);
+        unsafe { bf.launch(LaunchConfig { grid_dim: (sq.div_ceil(64).max(1) as u32, bh_q as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+    }
+
+    Ok((out, lse))
+}
+
+/// Complete 2D online-softmax attention using cuBLAS `__dp4a` (`CUDA_R_8I -> CUDA_R_32I`) on `sm_61..74`.
+/// `quant_pv`: `false` = INT8 Q@K^T + F32 P@V; `true` = dual INT8 (Q@K^T and P@V both `__dp4a`).
+/// Inputs: `q` `[B, Sq, Hq, D]`, `k` `[B, Sk, Hkv, D]`, `v` `[B, Sk, Hkv, D]` (all F32 contiguous or convertible).
+#[allow(clippy::too_many_arguments)]
+pub fn attention_2d_online_dp4a_lse(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f32,
+    causal: bool,
+    window: Option<usize>,
+    q_global_offset: usize,
+    k_global_offset: usize,
+    full_sq: usize,
+    full_sk: usize,
+    bq: usize,
+    bk: usize,
+    quant_pv: bool,
+) -> Result<(Tensor, Tensor)> {
+    use candle_core::cuda_backend::cudarc::cublas::{result as cb_res, sys as cb_sys};
+    use candle_core::cuda_backend::cudarc::driver::{DevicePtr, DevicePtrMut};
+
+    let (b, sq, hq, d) = q.dims4()?;
+    let (bk_dim, sk, hkv, dk) = k.dims4()?;
+    let (bv_dim, sv, hv, dv) = v.dims4()?;
+    if b != bk_dim || b != bv_dim || sk != sv || d != dk || d != dv || hkv != hv || hkv == 0 || hq % hkv != 0 {
+        candle_core::bail!("dp4a_attn shape mismatch: q={:?}, k={:?}, v={:?}", q.dims(), k.dims(), v.dims());
+    }
+    if d % 4 != 0 {
+        candle_core::bail!("dp4a_attn requires head_dim divisible by 4, got {d}");
+    }
+    let dev_wrap = q.device();
+    if sq == 0 || sk == 0 {
+        let out = Tensor::zeros((b, sq, hq, d), DType::F32, dev_wrap)?;
+        let lse = Tensor::full(f32::NEG_INFINITY, (b, hq, sq, 1), dev_wrap)?;
+        return Ok((out, lse));
+    }
+
+    let q_f32 = q.to_dtype(DType::F32)?.contiguous()?;
+    let k_f32 = k.to_dtype(DType::F32)?.contiguous()?;
+    let v_f32 = v.to_dtype(DType::F32)?.contiguous()?;
+
+    let candle_core::Device::Cuda(cdev) = dev_wrap.clone() else {
+        candle_core::bail!("dp4a_attn requires CUDA device");
+    };
+    let stream = cdev.cuda_stream();
+    let ptx = ptx_for(&cdev)?;
+
+    let sq_pad = (sq + 3) & !3;
+    let sk_pad = (sk + 3) & !3;
+    let rep = hq / hkv;
+    let causal_shift = full_sk as isize - full_sq as isize;
+    let bh_q = b * hq;
+    let bh_kv = b * hkv;
+
+    // 1. Compute k_mean [B*Hkv, D] and quantize Q -> [B*Hq, Sq_pad, D] + K -> [B*Hkv, Sk_pad, D]
+    let mut k_mean = unsafe { cdev.alloc::<f32>(bh_kv * d)? };
+    let mut q_i8 = unsafe { cdev.alloc::<u8>(bh_q * sq_pad * d)? };
+    let mut q_scale = unsafe { cdev.alloc::<f32>(bh_q * sq)? };
+    let mut q_bias = unsafe { cdev.alloc::<f32>(bh_q * sq)? };
+    let mut k_i8 = unsafe { cdev.alloc::<u8>(bh_kv * sk_pad * d)? };
+    let mut k_scale = unsafe { cdev.alloc::<f32>(bh_kv * sk)? };
+
+    {
+        let (st_k, lk) = k_f32.storage_and_layout();
+        let (st_q, lq) = q_f32.storage_and_layout();
+        let (Storage::Cuda(ck), Storage::Cuda(cq)) = (&*st_k, &*st_q) else { unreachable!() };
+        let kp_in = dev_ptr(ck, lk)?;
+        let qp_in = dev_ptr(cq, lq)?;
+
+        let (bi, ski, hkvi, di) = (b as i32, sk as i32, hkv as i32, d as i32);
+        {
+            let f_mean = cdev.get_or_load_custom_func("k_mean_bshd_f32", MODULE, ptx)?;
+            let (kmp, _gkm) = k_mean.device_ptr_mut(&stream);
+            let mut bld = f_mean.builder();
+            bld.arg(&kp_in).arg(&kmp).arg(&bi).arg(&ski).arg(&hkvi).arg(&di);
+            unsafe { bld.launch(LaunchConfig { grid_dim: ((bh_kv * d).min(65535) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+        }
+
+        let f_quant = cdev.get_or_load_custom_func("quant_bshd_to_bhsd_i8", MODULE, ptx)?;
+        let (kmp_r, _gkm2) = k_mean.device_ptr(&stream);
+
+        // Quantize K (smoothed by k_mean)
+        {
+            let (ki8p, _gk1) = k_i8.device_ptr_mut(&stream);
+            let (kscp, _gk2) = k_scale.device_ptr_mut(&stream);
+            let null_bias: u64 = 0;
+            let sk_pad_i = sk_pad as i32;
+            let (sub_m, cmp_b, zero_sc) = (1i32, 0i32, 0.0f32);
+            let blocks = (bh_kv * sk).div_ceil(8) as u32;
+            let mut bq_k = f_quant.builder();
+            bq_k.arg(&kp_in).arg(&kmp_r).arg(&ki8p).arg(&kscp).arg(&null_bias)
+                .arg(&bi).arg(&ski).arg(&hkvi).arg(&hkvi).arg(&di).arg(&sk_pad_i)
+                .arg(&sub_m).arg(&cmp_b).arg(&zero_sc);
+            unsafe { bq_k.launch(LaunchConfig { grid_dim: (blocks.max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+        }
+
+        // Quantize Q + compute q_bias = dot(q, k_mean) * scale
+        {
+            let (qi8p, _gq1) = q_i8.device_ptr_mut(&stream);
+            let (qscp, _gq2) = q_scale.device_ptr_mut(&stream);
+            let (qbp, _gq3) = q_bias.device_ptr_mut(&stream);
+            let (sqi, hqi, sq_pad_i) = (sq as i32, hq as i32, sq_pad as i32);
+            let (sub_m, cmp_b) = (0i32, 1i32);
+            let blocks = (bh_q * sq).div_ceil(8) as u32;
+            let mut bq_q = f_quant.builder();
+            bq_q.arg(&qp_in).arg(&kmp_r).arg(&qi8p).arg(&qscp).arg(&qbp)
+                .arg(&bi).arg(&sqi).arg(&hqi).arg(&hkvi).arg(&di).arg(&sq_pad_i)
+                .arg(&sub_m).arg(&cmp_b).arg(&scale);
+            unsafe { bq_q.launch(LaunchConfig { grid_dim: (blocks.max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+        }
+    }
+
+    // Drop F32 Q/K immediately — only V remains!
+    drop(q_f32);
+    drop(k_f32);
+    drop(k_mean);
+
+    // Prepare V for F32 PV fallback mode if !quant_pv
+    let vt_f32 = if !quant_pv {
+        let vt_base = v_f32.transpose(1, 2)?.contiguous()?; // [B, Hkv, Sk, D]
+        if rep == 1 {
+            Some(vt_base)
+        } else {
+            Some(vt_base.unsqueeze(2)?.expand((b, hkv, rep, sk, d))?.reshape((b, hq, sk, d))?.contiguous()?)
+        }
+    } else {
+        None
+    };
+
+    struct QStateDp4a {
+        q0: usize,
+        nq: usize,
+        nq_pad: usize,
+        m: Tensor,
+        l: Tensor,
+        acc: Tensor,
+    }
+    let mut q_states = Vec::with_capacity(sq.div_ceil(bq));
+    for q0 in (0..sq).step_by(bq) {
+        let nq = bq.min(sq - q0);
+        q_states.push(QStateDp4a {
+            q0,
+            nq,
+            nq_pad: (nq + 3) & !3,
+            m: Tensor::full(f32::NEG_INFINITY, (b, hq, nq, 1), dev_wrap)?,
+            l: Tensor::zeros((b, hq, nq, 1), DType::F32, dev_wrap)?,
+            acc: Tensor::zeros((b, hq, nq, d), DType::F32, dev_wrap)?,
+        });
+    }
+
+    let max_nq = bq.min(sq);
+    let max_nq_pad = (max_nq + 3) & !3;
+    let max_nk = bk.min(sk);
+    let max_nk_pad = (max_nk + 3) & !3;
+
+    // Reusable scratch buffers (zero per-tile allocation overhead!)
+    let mut s_i32_buf = unsafe { cdev.alloc::<i32>(bh_q * max_nq_pad * max_nk_pad)? };
+    let p_f32_buf = if !quant_pv { Some(Tensor::zeros((b, hq, max_nq, max_nk), DType::F32, dev_wrap)?) } else { None };
+    let mut p_i8_buf = if quant_pv { Some(unsafe { cdev.alloc::<u8>(bh_q * max_nq_pad * max_nk_pad)? }) } else { None };
+    let mut p_scale_buf = if quant_pv { Some(unsafe { cdev.alloc::<f32>(bh_q * max_nq)? }) } else { None };
+    let mut v_i8_buf = if quant_pv { Some(unsafe { cdev.alloc::<u8>(bh_kv * d * max_nk_pad)? }) } else { None };
+    let mut v_scale_buf = if quant_pv { Some(unsafe { cdev.alloc::<f32>(bh_kv * d)? }) } else { None };
+    let mut c_i32_buf = if quant_pv { Some(unsafe { cdev.alloc::<i32>(bh_q * max_nq_pad * d)? }) } else { None };
+
+    let f_softmax = cdev.get_or_load_custom_func("online_softmax_i32_update", MODULE, ptx)?;
+    let f_qv = if quant_pv { Some(cdev.get_or_load_custom_func("quant_v_tile_bhsd_i8", MODULE, ptx)?) } else { None };
+    let f_acc = if quant_pv { Some(cdev.get_or_load_custom_func("acc_add_i32_scaled", MODULE, ptx)?) } else { None };
+
+    for k0 in (0..sk).step_by(bk) {
+        let nk = bk.min(sk - k0);
+        let nk_pad = (nk + 3) & !3;
+        let k_g_lo = k_global_offset + k0;
+        let k_g_hi = k_g_lo + nk - 1;
+
+        let any_q_visible = q_states.iter().any(|qs| {
+            let q_g_lo = q_global_offset + qs.q0;
+            let q_g_hi = q_g_lo + qs.nq - 1;
+            if causal && (k_g_lo as isize) > (q_g_hi as isize) + causal_shift {
+                return false;
+            }
+            if let Some(w) = window {
+                if k_g_hi + w < q_g_lo || k_g_lo > q_g_hi + w {
+                    return false;
+                }
+            }
+            true
+        });
+        if !any_q_visible {
+            continue;
+        }
+
+        let vc_f32 = if !quant_pv {
+            Some(vt_f32.as_ref().unwrap().narrow(2, k0, nk)?.contiguous()?)
+        } else {
+            // Quantize V tile [k0..k0+nk] into v_i8_buf [B*Hkv, D, nk_pad] & v_scale_buf [B*Hkv, D]
+            let (st_v, lv) = v_f32.storage_and_layout();
+            let Storage::Cuda(cv) = &*st_v else { unreachable!() };
+            let vp = dev_ptr(cv, lv)?;
+            let (vi8p, _gv1) = v_i8_buf.as_mut().unwrap().device_ptr_mut(&stream);
+            let (vscp, _gv2) = v_scale_buf.as_mut().unwrap().device_ptr_mut(&stream);
+            let (bi, ski, hkvi, di, k0i, nki, nkpi) = (b as i32, sk as i32, hkv as i32, d as i32, k0 as i32, nk as i32, nk_pad as i32);
+            let mut bqv = f_qv.as_ref().unwrap().builder();
+            bqv.arg(&vp).arg(&vi8p).arg(&vscp).arg(&bi).arg(&ski).arg(&hkvi).arg(&di).arg(&k0i).arg(&nki).arg(&nkpi);
+            unsafe { bqv.launch(LaunchConfig { grid_dim: ((bh_kv * d).min(65535) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+            None
+        };
+
+        for qs in &mut q_states {
+            let nq = qs.nq;
+            let nq_pad = qs.nq_pad;
+            let q_g_lo = q_global_offset + qs.q0;
+            let q_g_hi = q_g_lo + nq - 1;
+            if causal && (k_g_lo as isize) > (q_g_hi as isize) + causal_shift {
+                continue;
+            }
+            if let Some(w) = window {
+                if k_g_hi + w < q_g_lo || k_g_lo > q_g_hi + w {
+                    continue;
+                }
+            }
+
+            // 2a. Q @ K^T via cublasGemmStridedBatchedEx (CUDA_R_8I -> CUDA_R_32I)
+            {
+                let (kp, _gk) = k_i8.device_ptr(&stream);
+                let (qp, _gq) = q_i8.device_ptr(&stream);
+                let (sp, _gs) = s_i32_buf.device_ptr_mut(&stream);
+                let alpha = 1i32;
+                let beta = 0i32;
+                let stride_k = (sk_pad * d) as i64;
+                let stride_q = (sq_pad * d) as i64;
+                let stride_s = (nq_pad * nk_pad) as i64;
+                with_cublas_stream(&cdev, |handle| -> Result<()> {
+                    if false && rep == 1 {
+                        unsafe {
+                            cb_res::gemm_strided_batched_ex(
+                                handle,
+                                cb_sys::cublasOperation_t::CUBLAS_OP_T,
+                                cb_sys::cublasOperation_t::CUBLAS_OP_N,
+                                nk_pad as i32,
+                                nq_pad as i32,
+                                d as i32,
+                                &alpha as *const i32 as *const std::ffi::c_void,
+                                (kp + (k0 * d) as u64) as *const std::ffi::c_void,
+                                cb_sys::cudaDataType::CUDA_R_8I,
+                                d as i32,
+                                stride_k,
+                                (qp + (qs.q0 * d) as u64) as *const std::ffi::c_void,
+                                cb_sys::cudaDataType::CUDA_R_8I,
+                                d as i32,
+                                stride_q,
+                                &beta as *const i32 as *const std::ffi::c_void,
+                                sp as *mut std::ffi::c_void,
+                                cb_sys::cudaDataType::CUDA_R_32I,
+                                nk_pad as i32,
+                                stride_s,
+                                bh_q as i32,
+                                cb_sys::cublasComputeType_t::CUBLAS_COMPUTE_32I,
+                                cb_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                            ).map_err(|e| candle_core::Error::Msg(format!("dp4a QK batchedEx: {e:?}")))?;
+                        }
+                    } else {
+                        for b_idx in 0..b {
+                            for hkv_idx in 0..hkv {
+                                let kv_head = b_idx * hkv + hkv_idx;
+                                for r_idx in 0..rep {
+                                    let q_head = b_idx * hq + hkv_idx * rep + r_idx;
+                                    unsafe {
+                                        cb_res::gemm_ex(
+                                            handle,
+                                            cb_sys::cublasOperation_t::CUBLAS_OP_T,
+                                            cb_sys::cublasOperation_t::CUBLAS_OP_N,
+                                            nk_pad as i32,
+                                            nq_pad as i32,
+                                            d as i32,
+                                            &alpha as *const i32 as *const std::ffi::c_void,
+                                            (kp + (kv_head * sk_pad * d + k0 * d) as u64) as *const std::ffi::c_void,
+                                            cb_sys::cudaDataType::CUDA_R_8I,
+                                            d as i32,
+                                            (qp + (q_head * sq_pad * d + qs.q0 * d) as u64) as *const std::ffi::c_void,
+                                            cb_sys::cudaDataType::CUDA_R_8I,
+                                            d as i32,
+                                            &beta as *const i32 as *const std::ffi::c_void,
+                                            (sp as *mut i32).add(q_head * nq_pad * nk_pad) as *mut std::ffi::c_void,
+                                            cb_sys::cudaDataType::CUDA_R_32I,
+                                            nk_pad as i32,
+                                            cb_sys::cublasComputeType_t::CUBLAS_COMPUTE_32I,
+                                            cb_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                                        ).map_err(|e| candle_core::Error::Msg(format!("dp4a QK GQA gemm_ex (m={nk_pad} n={nq_pad} k={d}): {e:?}")))?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+
+            // Prepare P_f32 sub-view when !quant_pv
+            let p_f32_tile = if !quant_pv {
+                let pf = p_f32_buf.as_ref().unwrap();
+                Some(pf.reshape((b * hq * max_nq * max_nk,))?.narrow(0, 0, bh_q * nq * nk)?.reshape((b, hq, nq, nk))?)
+            } else {
+                None
+            };
+
+            // 2b. Online Softmax update
+            {
+                let (sp_r, _gs) = s_i32_buf.device_ptr(&stream);
+                let (qscp, _gq1) = q_scale.device_ptr(&stream);
+                let (kscp, _gk1) = k_scale.device_ptr(&stream);
+                let (qbp, _gqb) = q_bias.device_ptr(&stream);
+                let (st_m, lm) = qs.m.storage_and_layout();
+                let (st_l, ll) = qs.l.storage_and_layout();
+                let (st_a, la) = qs.acc.storage_and_layout();
+                let (Storage::Cuda(cm), Storage::Cuda(cl), Storage::Cuda(ca)) = (&*st_m, &*st_l, &*st_a) else { unreachable!() };
+                let (mp, lp, ap) = (dev_ptr(cm, lm)?, dev_ptr(cl, ll)?, dev_ptr(ca, la)?);
+
+                let (pf_ptr, pi8_ptr, psc_ptr): (u64, u64, u64) = if !quant_pv {
+                    let (st_p, lp2) = p_f32_tile.as_ref().unwrap().storage_and_layout();
+                    let Storage::Cuda(cp) = &*st_p else { unreachable!() };
+                    (dev_ptr(cp, lp2)?, 0u64, 0u64)
+                } else {
+                    (0u64, p_i8_buf.as_mut().unwrap().device_ptr_mut(&stream).0, p_scale_buf.as_mut().unwrap().device_ptr_mut(&stream).0)
+                };
+                let total_rows = (bh_q * nq) as i64;
+                let (hi, hkvi, nqi, nqpi, nki, nkpi, sqi, ski, di) = (
+                    hq as i32, hkv as i32, nq as i32, nq_pad as i32, nk as i32, nk_pad as i32,
+                    sq as i32, sk as i32, d as i32,
+                );
+                let (qg_l, kg_l, q0i, k0i) = (q_g_lo as i64, k_g_lo as i64, qs.q0 as i32, k0 as i32);
+                let causal_i = if causal { 1i32 } else { 0i32 };
+                let cs_l = causal_shift as i64;
+                let win_l = window.map(|w| w as i64).unwrap_or(-1i64);
+                let quant_p_i = if quant_pv { 1i32 } else { 0i32 };
+                let mut bs = f_softmax.builder();
+                bs.arg(&sp_r).arg(&qscp).arg(&kscp).arg(&qbp)
+                  .arg(&mp).arg(&lp).arg(&ap)
+                  .arg(&pf_ptr).arg(&pi8_ptr).arg(&psc_ptr)
+                  .arg(&total_rows).arg(&hi).arg(&hkvi)
+                  .arg(&nqi).arg(&nqpi).arg(&nki).arg(&nkpi)
+                  .arg(&sqi).arg(&ski).arg(&di).arg(&scale)
+                  .arg(&qg_l).arg(&kg_l).arg(&q0i).arg(&k0i)
+                  .arg(&causal_i).arg(&cs_l).arg(&win_l).arg(&quant_p_i);
+                unsafe { bs.launch(LaunchConfig { grid_dim: ((total_rows as usize).min(65535) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+            }
+
+            // 2c. P @ V accumulation
+            if !quant_pv {
+                sgemm_strided_batched_add_f32(p_f32_tile.as_ref().unwrap(), vc_f32.as_ref().unwrap(), &qs.acc)?;
+            } else {
+                let stride_v = (d * nk_pad) as i64;
+                let stride_p = (nq_pad * nk_pad) as i64;
+                let stride_c = (nq_pad * d) as i64;
+                {
+                let (vi8p, _gv) = v_i8_buf.as_ref().unwrap().device_ptr(&stream);
+                let (pi8p, _gp) = p_i8_buf.as_ref().unwrap().device_ptr(&stream);
+                let (cip, _gc) = c_i32_buf.as_mut().unwrap().device_ptr_mut(&stream);
+                let alpha = 1i32;
+                let beta = 0i32;
+                with_cublas_stream(&cdev, |handle| -> Result<()> {
+                    if false && rep == 1 {
+                        unsafe {
+                            cb_res::gemm_strided_batched_ex(
+                                handle,
+                                cb_sys::cublasOperation_t::CUBLAS_OP_T,
+                                cb_sys::cublasOperation_t::CUBLAS_OP_N,
+                                d as i32,
+                                nq_pad as i32,
+                                nk_pad as i32,
+                                &alpha as *const i32 as *const std::ffi::c_void,
+                                vi8p as *const std::ffi::c_void,
+                                cb_sys::cudaDataType::CUDA_R_8I,
+                                nk_pad as i32,
+                                stride_v,
+                                pi8p as *const std::ffi::c_void,
+                                cb_sys::cudaDataType::CUDA_R_8I,
+                                nk_pad as i32,
+                                stride_p,
+                                &beta as *const i32 as *const std::ffi::c_void,
+                                cip as *mut std::ffi::c_void,
+                                cb_sys::cudaDataType::CUDA_R_32I,
+                                d as i32,
+                                stride_c,
+                                bh_q as i32,
+                                cb_sys::cublasComputeType_t::CUBLAS_COMPUTE_32I,
+                                cb_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                            ).map_err(|e| candle_core::Error::Msg(format!("dp4a PV batchedEx: {e:?}")))?;
+                        }
+                    } else {
+                        for b_idx in 0..b {
+                            for hkv_idx in 0..hkv {
+                                let kv_head = b_idx * hkv + hkv_idx;
+                                for r_idx in 0..rep {
+                                    let q_head = b_idx * hq + hkv_idx * rep + r_idx;
+                                    unsafe {
+                                        cb_res::gemm_ex(
+                                            handle,
+                                            cb_sys::cublasOperation_t::CUBLAS_OP_T,
+                                            cb_sys::cublasOperation_t::CUBLAS_OP_N,
+                                            d as i32,
+                                            nq_pad as i32,
+                                            nk_pad as i32,
+                                            &alpha as *const i32 as *const std::ffi::c_void,
+                                            (vi8p + (kv_head * d * nk_pad) as u64) as *const std::ffi::c_void,
+                                            cb_sys::cudaDataType::CUDA_R_8I,
+                                            nk_pad as i32,
+                                            (pi8p + (q_head * nq_pad * nk_pad) as u64) as *const std::ffi::c_void,
+                                            cb_sys::cudaDataType::CUDA_R_8I,
+                                            nk_pad as i32,
+                                            &beta as *const i32 as *const std::ffi::c_void,
+                                            (cip as *mut i32).add(q_head * nq_pad * d) as *mut std::ffi::c_void,
+                                            cb_sys::cudaDataType::CUDA_R_32I,
+                                            d as i32,
+                                            cb_sys::cublasComputeType_t::CUBLAS_COMPUTE_32I,
+                                            cb_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                                        ).map_err(|e| candle_core::Error::Msg(format!("dp4a PV GQA gemm_ex (m={d} n={nq_pad} k={nk_pad}): {e:?}")))?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+                }
+
+                let (st_a, la) = qs.acc.storage_and_layout();
+                let Storage::Cuda(ca) = &*st_a else { unreachable!() };
+                let ap = dev_ptr(ca, la)?;
+                let (cip_r, _gc2) = c_i32_buf.as_ref().unwrap().device_ptr(&stream);
+                let (pscp_r, _gp2) = p_scale_buf.as_ref().unwrap().device_ptr(&stream);
+                let (vscp_r, _gv2) = v_scale_buf.as_ref().unwrap().device_ptr(&stream);
+                let (bh_tot_i, hi, hkvi, nqi, nqpi, di) = (bh_q as i32, hq as i32, hkv as i32, nq as i32, nq_pad as i32, d as i32);
+                let total_elems = bh_q * nq * d;
+                let blocks = total_elems.div_ceil(256).min(65535) as u32;
+                let mut ba = f_acc.as_ref().unwrap().builder();
+                ba.arg(&ap).arg(&cip_r).arg(&pscp_r).arg(&vscp_r)
+                  .arg(&bh_tot_i).arg(&hi).arg(&hkvi).arg(&nqi).arg(&nqpi).arg(&di);
+                unsafe { ba.launch(LaunchConfig { grid_dim: (blocks.max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+            }
+        }
+    }
+
+    let mut out_chunks = Vec::with_capacity(q_states.len());
+    let mut lse_chunks = Vec::with_capacity(q_states.len());
+    for qs in q_states {
+        let eps = Tensor::full(1e-38f32, (b, hq, qs.nq, 1), dev_wrap)?;
+        let l_safe = qs.l.maximum(&eps)?;
+        out_chunks.push(qs.acc.broadcast_div(&l_safe)?);
+        lse_chunks.push((qs.m + l_safe.log()?)?);
+    }
+    let o = if out_chunks.len() == 1 { out_chunks.pop().unwrap() } else { Tensor::cat(&out_chunks, 2)? };
+    let lse = if lse_chunks.len() == 1 { lse_chunks.pop().unwrap() } else { Tensor::cat(&lse_chunks, 2)? };
+    Ok((o.transpose(1, 2)?.contiguous()?, lse))
 }
 
 struct MmqGgufF32 {

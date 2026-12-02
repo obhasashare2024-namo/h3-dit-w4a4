@@ -441,3 +441,22 @@ pub fn online_softmax_update_f32(
 ) -> Result<()> {
     candle_core::bail!("online_softmax_update_f32 requires cuda")
 }
+
+pub fn dp4a_attn_supported(_dev: &candle_core::Device) -> bool { false }
+
+#[allow(clippy::too_many_arguments)]
+pub fn attention_2d_online_dp4a_lse(
+    _q: &Tensor, _k: &Tensor, _v: &Tensor, _scale: f32, _causal: bool, _window: Option<usize>,
+    _q_global_offset: usize, _k_global_offset: usize, _full_sq: usize, _full_sk: usize,
+    _bq: usize, _bk: usize, _quant_pv: bool,
+) -> Result<(Tensor, Tensor)> {
+    candle_core::bail!("attention_2d_online_dp4a_lse requires cuda")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn flash_attn_dp4a_d128_lse(
+    _q: &Tensor, _k: &Tensor, _v: &Tensor, _scale: f32, _causal: bool, _window: Option<usize>,
+    _q_global_offset: usize, _k_global_offset: usize, _full_sq: usize, _full_sk: usize,
+) -> Result<(Tensor, Tensor)> {
+    candle_core::bail!("flash_attn_dp4a_d128_lse requires cuda")
+}
