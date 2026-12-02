@@ -589,6 +589,7 @@ extern "C" __global__ void bilinear_hw(const void* x, int kind, void* out, unsig
     }
 }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 struct U2 { u32 x, y; };
 struct U4 { u32 x, y, z, w; };
 
@@ -959,6 +960,8 @@ void ampere_w4a4_group256_gemm_sm86(
         }
     }
 }
+
+#endif // __CUDA_ARCH__ >= 800
 
 extern "C" __global__ void copy_slice_col(void* dst, const void* src,
                                          unsigned long long rows, unsigned long long dst_cols, unsigned long long src_cols,
@@ -1721,30 +1724,399 @@ extern "C" __global__ void mmq_iq4_xs_direct(
     y[(size_t)m_idx * N + n_idx] = f2bf(acc);
 }
 
+
+extern "C" __global__ void apply_score_mask(
+    float* s, unsigned long long bh, int nq, int nk,
+    int q_g_lo, int k_g_lo, int causal, int causal_shift, int window
+) {
+    unsigned long long total = bh * (unsigned long long)nq * (unsigned long long)nk;
+    for (unsigned long long idx = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x; idx < total;
+         idx += (unsigned long long)blockDim.x * gridDim.x) {
+        int j = (int)(idx % (unsigned long long)nk);
+        int i = (int)((idx / (unsigned long long)nk) % (unsigned long long)nq);
+        int qi = q_g_lo + i;
+        int kj = k_g_lo + j;
+        bool masked = false;
+        if (causal && kj > qi + causal_shift) masked = true;
+        if (window >= 0 && (kj + window < qi || kj > qi + window)) masked = true;
+        if (masked) s[idx] = __int_as_float((int)0xff800000);
+    }
+}
+
+extern "C" __global__ void online_softmax_update_f32(
+    float* __restrict__ s,     // [total_rows, nk], overwritten in-place with P
+    float* __restrict__ m_arr, // [total_rows]
+    float* __restrict__ l_arr, // [total_rows]
+    float* __restrict__ acc,   // [total_rows, d]
+    long long total_rows,
+    int nq,
+    int nk,
+    int d,
+    float scale,
+    long long q_g_lo,
+    long long k_g_lo,
+    int causal,
+    long long causal_shift,
+    long long window
+) {
+    const int tid = threadIdx.x;       // 0..255
+    const int warp = tid >> 5;         // 0..7
+    const int lane = tid & 31;         // 0..31
+    const float NEG_INF = __int_as_float((int)0xff800000);
+
+    __shared__ float sm_buf[8];
+    __shared__ int   sm_any[8];
+    __shared__ float sh_m_new;
+    __shared__ float sh_alpha;
+    __shared__ int   sh_row_any;
+
+    for (long long r = blockIdx.x; r < total_rows; r += (long long)gridDim.x) {
+        int i = (int)(r % (long long)nq);
+        long long qi = q_g_lo + (long long)i;
+        float* srow = s + r * (long long)nk;
+
+        float vals[4];
+        unsigned int vmask = 0u;
+        float rm = NEG_INF;
+        bool local_any = false;
+
+        #pragma unroll
+        for (int k_idx = 0; k_idx < 4; ++k_idx) {
+            int j = tid + k_idx * 256;
+            if (j < nk) {
+                long long kj = k_g_lo + (long long)j;
+                bool vis = !(causal && kj > qi + causal_shift)
+                        && !(window >= 0 && (kj + window < qi || kj > qi + window));
+                float sv = vis ? (srow[j] * scale) : NEG_INF;
+                vals[k_idx] = sv;
+                if (vis) {
+                    vmask |= (1u << k_idx);
+                    local_any = true;
+                    if (sv > rm) rm = sv;
+                }
+            }
+        }
+
+        // Warp max + any reduction (lockstep safe on sm_61)
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            float o = __shfl_xor_sync(0xffffffff, rm, off);
+            if (o > rm) rm = o;
+        }
+        unsigned int w_ballot = __ballot_sync(0xffffffff, local_any);
+        if (lane == 0) {
+            sm_buf[warp] = rm;
+            sm_any[warp] = (w_ballot != 0u) ? 1 : 0;
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            float bm = (tid < 8 && sm_any[tid]) ? sm_buf[tid] : NEG_INF;
+            int bany = (tid < 8) ? sm_any[tid] : 0;
+            #pragma unroll
+            for (int off = 4; off >= 1; off >>= 1) {
+                float o = __shfl_xor_sync(0xffffffff, bm, off);
+                if (o > bm) bm = o;
+                bany |= __shfl_xor_sync(0xffffffff, bany, off);
+            }
+            if (tid == 0) {
+                sh_row_any = bany;
+                if (bany) {
+                    float m_old = m_arr[r];
+                    float m_new = (m_old == NEG_INF || bm > m_old) ? bm : m_old;
+                    float alpha = (m_old == NEG_INF) ? 0.0f : expf(m_old - m_new);
+                    m_arr[r] = m_new;
+                    sh_m_new = m_new;
+                    sh_alpha = alpha;
+                } else {
+                    sh_m_new = NEG_INF;
+                    sh_alpha = 1.0f;
+                }
+            }
+        }
+        __syncthreads();
+
+        float l_part = 0.0f;
+        if (sh_row_any) {
+            float m_new = sh_m_new;
+            float alpha = sh_alpha;
+            #pragma unroll
+            for (int k_idx = 0; k_idx < 4; ++k_idx) {
+                int j = tid + k_idx * 256;
+                if (j < nk) {
+                    float pv = (vmask & (1u << k_idx)) ? expf(vals[k_idx] - m_new) : 0.0f;
+                    srow[j] = pv;
+                    l_part += pv;
+                }
+            }
+            for (int di = tid; di < d; di += 256) {
+                acc[r * (long long)d + di] *= alpha;
+            }
+        } else {
+            #pragma unroll
+            for (int k_idx = 0; k_idx < 4; ++k_idx) {
+                int j = tid + k_idx * 256;
+                if (j < nk) srow[j] = 0.0f;
+            }
+        }
+
+        // Reduce l_part across block (every thread hits uniform shfl + barrier)
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            l_part += __shfl_xor_sync(0xffffffff, l_part, off);
+        }
+        if (lane == 0) sm_buf[warp] = l_part;
+        __syncthreads();
+
+        if (warp == 0) {
+            float bs = (tid < 8) ? sm_buf[tid] : 0.0f;
+            #pragma unroll
+            for (int off = 4; off >= 1; off >>= 1) {
+                bs += __shfl_xor_sync(0xffffffff, bs, off);
+            }
+            if (tid == 0 && sh_row_any) {
+                l_arr[r] = l_arr[r] * sh_alpha + bs;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+#define FA_BR 32
+#define FA_BC 32
+#define FA_D 128
+#define FA_KV_STRIDE 132
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+flash_attn_f32_d128(
+    const float* __restrict__ Q,
+    const float* __restrict__ K,
+    const float* __restrict__ V,
+    float* __restrict__ O,
+    float* __restrict__ LSE,
+    int B, int Hq, int Hkv, int Sq, int Sk, int rep,
+    float scale, int causal, long long causal_shift, long long window, long long q_g_lo, long long k_g_lo
+) {
+    const int warp_id = threadIdx.x >> 5;   // 0..7 (8 warps = 256 threads, 4 Q-rows/warp)
+    const int lane    = threadIdx.x & 31;   // 0..31
+    const int q_block = blockIdx.x;
+    const int bh      = blockIdx.y;         // 0 .. B*Hq - 1
+    const int b       = bh / Hq;
+    const int hq      = bh - b * Hq;
+    const int hkv     = hq / rep;
+    const int q_base  = q_block * FA_BR;
+    if (q_base >= Sq) return;
+
+    __shared__ float Ks[FA_BC * FA_KV_STRIDE]; // 32*132*4 = 16896 B
+    __shared__ float Vs[FA_BC * FA_KV_STRIDE]; // 32*132*4 = 16896 B (total 33.0 KB <= 48 KB)
+    const float NEG_INF = __int_as_float((int)0xff800000);
+
+    float qreg[4][4];
+    float oreg[4][4];
+    float m_run[4], l_run[4];
+    unsigned int any_valid_mask = 0u;
+    int q_rows[4];
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        int qr = q_base + warp_id * 4 + r;
+        q_rows[r] = qr;
+        m_run[r] = NEG_INF;
+        l_run[r] = 0.0f;
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) oreg[r][t] = 0.0f;
+        if (qr < Sq) {
+            long long qoff = (((long long)b * Sq + qr) * Hq + hq) * (long long)FA_D;
+            qreg[r][0] = Q[qoff + lane];
+            qreg[r][1] = Q[qoff + lane + 32];
+            qreg[r][2] = Q[qoff + lane + 64];
+            qreg[r][3] = Q[qoff + lane + 96];
+        } else {
+            qreg[r][0] = qreg[r][1] = qreg[r][2] = qreg[r][3] = 0.0f;
+        }
+    }
+
+    int qb_hi = q_base + FA_BR - 1;
+    if (qb_hi >= Sq) qb_hi = Sq - 1;
+    long long qg_lo = q_g_lo + (long long)q_base;
+    long long qg_hi = q_g_lo + (long long)qb_hi;
+
+    long long k_min_local = 0;
+    long long k_max_local = (long long)Sk - 1;
+    if (window >= 0) {
+        long long wlo = qg_lo - window - k_g_lo;
+        if (wlo > k_min_local) k_min_local = wlo;
+        long long whi = qg_hi + window - k_g_lo;
+        if (whi < k_max_local) k_max_local = whi;
+    }
+    if (causal) {
+        long long chi = qg_hi + causal_shift - k_g_lo;
+        if (chi < k_max_local) k_max_local = chi;
+    }
+
+    long long k_min_c = (k_min_local < 0) ? 0 : (k_min_local > (long long)Sk ? (long long)Sk : k_min_local);
+    long long k_max_c = (k_max_local < 0) ? -1 : (k_max_local >= (long long)Sk ? (long long)(Sk - 1) : k_max_local);
+    int k_start = (int)((k_min_c / FA_BC) * FA_BC);
+    int k_end   = (int)k_max_c;
+
+    const long long kv_base = (long long)b * Sk * Hkv * FA_D + (long long)hkv * FA_D;
+    const long long kv_row_stride = (long long)Hkv * FA_D;
+
+    for (int k0 = k_start; k0 <= k_end; k0 += FA_BC) {
+        #pragma unroll 1
+        for (int p = 0; p < 16; ++p) {
+            int idx = threadIdx.x + p * 256;
+            int kr = idx >> 7;
+            int kd = idx & 127;
+            int kg = k0 + kr;
+            float kval = 0.0f, vval = 0.0f;
+            if (kg < Sk) {
+                long long koff = kv_base + (long long)kg * kv_row_stride + kd;
+                kval = K[koff];
+                vval = V[koff];
+            }
+            Ks[kr * FA_KV_STRIDE + kd] = kval;
+            Vs[kr * FA_KV_STRIDE + kd] = vval;
+        }
+        __syncthreads();
+
+        #pragma unroll 1
+        for (int jc = 0; jc < FA_BC; jc += 4) {
+            if (k0 + jc >= Sk || k0 + jc > k_end) break;
+            float sc[4][4];
+            unsigned int vis_mask[4] = {0u, 0u, 0u, 0u};
+            const bool no_mask = (!causal) && (window < 0) && (k0 + jc + 3 < Sk);
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                int krow = jc + t;
+                int k_col = k0 + krow;
+                int sm_off = krow * FA_KV_STRIDE + lane;
+                float k0v = Ks[sm_off];
+                float k1v = Ks[sm_off + 32];
+                float k2v = Ks[sm_off + 64];
+                float k3v = Ks[sm_off + 96];
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    float d = qreg[r][0]*k0v + qreg[r][1]*k1v + qreg[r][2]*k2v + qreg[r][3]*k3v;
+                    #pragma unroll
+                    for (int off = 16; off >= 1; off >>= 1) d += __shfl_xor_sync(0xffffffff, d, off);
+                    int qr = q_rows[r];
+                    bool v;
+                    if (no_mask) {
+                        v = (qr < Sq);
+                    } else {
+                        long long qi = q_g_lo + (long long)qr;
+                        long long kj = k_g_lo + (long long)k_col;
+                        v = (qr < Sq) && (k_col < Sk);
+                        if (causal && kj > qi + causal_shift) v = false;
+                        if (window >= 0 && (kj + window < qi || kj > qi + window)) v = false;
+                    }
+                    if (v) vis_mask[r] |= (1u << t);
+                    sc[r][t] = v ? (d * scale) : NEG_INF;
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                if (vis_mask[r] != 0u) {
+                    float rm = NEG_INF;
+                    #pragma unroll
+                    for (int t = 0; t < 4; ++t) {
+                        if ((vis_mask[r] & (1u << t)) && sc[r][t] > rm) rm = sc[r][t];
+                    }
+                    bool had = (any_valid_mask & (1u << r)) != 0u;
+                    float m_new = (!had || rm > m_run[r]) ? rm : m_run[r];
+                    float alpha = had ? expf(m_run[r] - m_new) : 0.0f;
+                    #pragma unroll
+                    for (int d = 0; d < 4; ++d) oreg[r][d] *= alpha;
+                    float l_inc = 0.0f;
+                    #pragma unroll
+                    for (int t = 0; t < 4; ++t) {
+                        float p_val = (vis_mask[r] & (1u << t)) ? expf(sc[r][t] - m_new) : 0.0f;
+                        l_inc += p_val;
+                        int sm_off = (jc + t) * FA_KV_STRIDE + lane;
+                        oreg[r][0] += p_val * Vs[sm_off];
+                        oreg[r][1] += p_val * Vs[sm_off + 32];
+                        oreg[r][2] += p_val * Vs[sm_off + 64];
+                        oreg[r][3] += p_val * Vs[sm_off + 96];
+                    }
+                    m_run[r] = m_new;
+                    l_run[r] = l_run[r] * alpha + l_inc;
+                    any_valid_mask |= (1u << r);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        int qr = q_rows[r];
+        if (qr < Sq) {
+            long long ooff = (((long long)b * Sq + qr) * Hq + hq) * (long long)FA_D;
+            long long loff = ((long long)b * Hq + hq) * (long long)Sq + qr;
+            bool had = (any_valid_mask & (1u << r)) != 0u;
+            if (!had || l_run[r] <= 0.0f) {
+                O[ooff + lane] = 0.0f;
+                O[ooff + lane + 32] = 0.0f;
+                O[ooff + lane + 64] = 0.0f;
+                O[ooff + lane + 96] = 0.0f;
+                if (lane == 0) LSE[loff] = NEG_INF;
+            } else {
+                float inv_l = 1.0f / l_run[r];
+                O[ooff + lane] = oreg[r][0] * inv_l;
+                O[ooff + lane + 32] = oreg[r][1] * inv_l;
+                O[ooff + lane + 64] = oreg[r][2] * inv_l;
+                O[ooff + lane + 96] = oreg[r][3] * inv_l;
+                if (lane == 0) LSE[loff] = m_run[r] + logf(l_run[r]);
+            }
+        }
+    }
+}
+
 "#;
 
-fn ptx() -> Result<&'static str> {
-    static PTX: OnceLock<std::result::Result<String, String>> = OnceLock::new();
-    let r = PTX.get_or_init(|| {
-        let opts = candle_core::cuda_backend::cudarc::nvrtc::CompileOptions {
-            use_fast_math: Some(false),
-            options: vec!["--std=c++17".into(), "--gpu-architecture=compute_86".into()],
-            ..Default::default()
-        };
-        candle_core::cuda_backend::cudarc::nvrtc::compile_ptx_with_opts(SRC, opts)
-            .map(|p| {
-                let mut src = p.to_src();
-                for v in ["9.4", "9.3", "9.2", "9.1", "9.0", "8.9", "8.8", "8.7", "8.6"] {
-                    if src.contains(&format!(".version {}", v)) {
-                        src = src.replace(&format!(".version {}", v), ".version 8.5");
-                        break;
-                    }
-                }
-                src
-            })
-            .map_err(|e| format!("nvrtc: {e:?}"))
-    });
-    r.as_deref().map_err(|e| candle_core::Error::Msg(e.clone()))
+fn resolve_nvrtc_arch(dev: &candle_core::CudaDevice) -> Result<(String, i32)> {
+    if let Ok(ov) = std::env::var("H3_CUDA_ARCH") {
+        let v = ov.trim();
+        let valid = v.starts_with("compute_") && v[8..].chars().all(|c| c.is_ascii_digit());
+        if !valid {
+            candle_core::bail!("invalid H3_CUDA_ARCH={v:?}; expected e.g. compute_61 or compute_86");
+        }
+        let cc: i32 = v[8..].parse().unwrap_or(86);
+        return Ok((v.to_string(), cc));
+    }
+    let (arch, cc) = crate::attn8::arch_of(dev)?;
+    // Preserve sm_86 target for Ampere+ so behavior is 100% identical on RTX 3070/4090.
+    let target = if cc >= 80 { "compute_86".to_string() } else { arch };
+    Ok((target, cc))
+}
+
+fn ptx_for(dev: &candle_core::CudaDevice) -> Result<&'static str> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static PTX_CACHE: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+    let (arch, _cc) = resolve_nvrtc_arch(dev)?;
+    let cache = PTX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&cached) = cache.lock().unwrap().get(&arch) {
+        return Ok(cached);
+    }
+    let opts = candle_core::cuda_backend::cudarc::nvrtc::CompileOptions {
+        use_fast_math: Some(false),
+        options: vec!["--std=c++17".into(), format!("--gpu-architecture={arch}")],
+        ..Default::default()
+    };
+    let p = candle_core::cuda_backend::cudarc::nvrtc::compile_ptx_with_opts(SRC, opts)
+        .map_err(|e| candle_core::Error::Msg(format!("nvrtc ({arch}): {e:?}")))?;
+    let mut src = p.to_src();
+    for v in ["9.4", "9.3", "9.2", "9.1", "9.0", "8.9", "8.8", "8.7", "8.6"] {
+        if src.contains(&format!(".version {}", v)) {
+            src = src.replace(&format!(".version {}", v), ".version 8.5");
+            break;
+        }
+    }
+    let leaked: &'static str = Box::leak(src.into_boxed_str());
+    cache.lock().unwrap().insert(arch, leaked);
+    Ok(leaked)
 }
 
 const MODULE: &str = "h3_kernels";
@@ -1831,7 +2203,7 @@ impl CustomOp2 for DequantI8 {
         let n = dims.0 * dims.1;
         let per_row = (sl.shape().elem_count() == dims.0 && dims.0 > 1) as i32;
         let dev = q.device().clone();
-        let func = dev.get_or_load_custom_func("dequant_i8", MODULE, ptx()?)?;
+        let func = dev.get_or_load_custom_func("dequant_i8", MODULE, ptx_for(&dev)?)?;
         let out = alloc_out(&dev, self.out, n)?;
         let (qp, sp, op) = (dev_ptr(q, ql)?, dev_ptr(s, sl)?, out_ptr(&out)?);
         let (r, c, ok) = (dims.0 as u64, dims.1 as u64, kind_of(self.out)?);
@@ -1872,7 +2244,7 @@ impl CustomOp3 for DequantNvfp4 {
         let rows = ql.shape().dims()[0];
         let n = rows * self.k;
         let dev = q.device().clone();
-        let func = dev.get_or_load_custom_func("dequant_nvfp4", MODULE, ptx()?)?;
+        let func = dev.get_or_load_custom_func("dequant_nvfp4", MODULE, ptx_for(&dev)?)?;
         let out = alloc_out(&dev, self.out, n)?;
         let (qp, bp, gp, op) = (dev_ptr(q, ql)?, dev_ptr(bs, bl)?, dev_ptr(g, gl)?, out_ptr(&out)?);
         let (r, k, ok) = (rows as u64, self.k as u64, kind_of(self.out)?);
@@ -1908,7 +2280,7 @@ impl CustomOp2 for DequantW4A8ToI8 {
         let rows = ql.shape().dims()[0];
         let n = rows * self.k;
         let dev = q.device().clone();
-        let func = dev.get_or_load_custom_func("dequant_w4a8_to_i8", MODULE, ptx()?)?;
+        let func = dev.get_or_load_custom_func("dequant_w4a8_to_i8", MODULE, ptx_for(&dev)?)?;
         let out = alloc_out(&dev, DType::U8, n)?;
         let (cb_storage, cb_layout) = self.cb.storage_and_layout();
         let cbp = match &*cb_storage {
@@ -1955,7 +2327,7 @@ impl CustomOp3 for DequantW4A8 {
         let rows = ql.shape().dims()[0];
         let n = rows * self.k;
         let dev = q.device().clone();
-        let func = dev.get_or_load_custom_func("dequant_w4a8", MODULE, ptx()?)?;
+        let func = dev.get_or_load_custom_func("dequant_w4a8", MODULE, ptx_for(&dev)?)?;
         let out = alloc_out(&dev, self.out, n)?;
         let (cb_storage, cb_layout) = self.cb.storage_and_layout();
         let cbp = match &*cb_storage {
@@ -1998,7 +2370,7 @@ impl CustomOp2 for DequantSymW4A4 {
         let rows = ql.shape().dims()[0];
         let n = rows * self.k;
         let dev = q.device().clone();
-        let func = dev.get_or_load_custom_func("dequant_sym_w4a4", MODULE, ptx()?)?;
+        let func = dev.get_or_load_custom_func("dequant_sym_w4a4", MODULE, ptx_for(&dev)?)?;
         let out = alloc_out(&dev, self.out, n)?;
         let (qp, sp, op) = (dev_ptr(q, ql)?, dev_ptr(scale, sl)?, out_ptr(&out)?);
         let (r, k, ok) = (rows as u64, self.k as u64, kind_of(self.out)?);
@@ -2043,7 +2415,7 @@ impl CustomOp2 for QkNormRope {
         need_contig(csl, "rope table")?;
         let s = xl.shape().dims()[0];
         let dev = x.device().clone();
-        let func = dev.get_or_load_custom_func("qk_norm_rope", MODULE, ptx()?)?;
+        let func = dev.get_or_load_custom_func("qk_norm_rope", MODULE, ptx_for(&dev)?)?;
         let n = s * self.heads * self.head_dim;
         let out = alloc_out(&dev, self.out, n)?;
         let (wp, wk, has_w) = match &self.weight {
@@ -2156,7 +2528,7 @@ impl CustomOp2 for Modulate {
         need_contig(scl, "modulate scale")?;
         let (s, c) = xl.shape().dims2()?;
         let dev = x.device().clone();
-        let func = dev.get_or_load_custom_func("modulate", MODULE, ptx()?)?;
+        let func = dev.get_or_load_custom_func("modulate", MODULE, ptx_for(&dev)?)?;
         let out = alloc_out(&dev, x.dtype(), s * c)?;
         let shp = cuda_ptr_of(&self.shift)?;
         let ip = cuda_ptr_of(&self.idx)?;
@@ -2203,7 +2575,7 @@ impl CustomOp2 for GateAdd {
         need_contig(yl, "gate_add y")?;
         let (s, c) = xl.shape().dims2()?;
         let dev = x.device().clone();
-        let func = dev.get_or_load_custom_func("gate_add", MODULE, ptx()?)?;
+        let func = dev.get_or_load_custom_func("gate_add", MODULE, ptx_for(&dev)?)?;
         let out = alloc_out(&dev, x.dtype(), s * c)?;
         let gp = cuda_ptr_of(&self.gate)?;
         let ip = cuda_ptr_of(&self.idx)?;
@@ -2235,7 +2607,7 @@ pub fn gate_add_inplace(x: &Tensor, y: &Tensor, gate: &Tensor, idx: &Tensor) -> 
     match (&*st_x, &*st_y) {
         (Storage::Cuda(cx), Storage::Cuda(cy)) => {
             let dev = cx.device().clone();
-            let func = dev.get_or_load_custom_func("gate_add", MODULE, ptx()?)?;
+            let func = dev.get_or_load_custom_func("gate_add", MODULE, ptx_for(&dev)?)?;
             let gp = cuda_ptr_of(gate)?;
             let ip = cuda_ptr_of(idx)?;
             let xp = dev_ptr(cx, lx)?;
@@ -2268,7 +2640,7 @@ impl CustomOp1 for Act1d {
         need_contig(xl, "act1d x")?;
         let (b, c, l) = xl.shape().dims3()?;
         let dev = x.device().clone();
-        let func = dev.get_or_load_custom_func("act1d", MODULE, ptx()?)?;
+        let func = dev.get_or_load_custom_func("act1d", MODULE, ptx_for(&dev)?)?;
         let n = b * c * l;
         let out = alloc_out(&dev, DType::F32, n)?;
         let (xp, op) = (dev_ptr(x, xl)?, out_ptr(&out)?);
@@ -2358,7 +2730,7 @@ impl CustomOp2 for Int8Linear {
         let q = unsafe { dev.alloc::<u8>(m * k)? };
         let xs = unsafe { dev.alloc::<f32>(m)? };
         let rot = self.rotate && k % 256 == 0 && k / 256 <= 64;
-        let quant = dev.get_or_load_custom_func(if rot { "quant_rows_i8_rot" } else { "quant_rows_i8" }, MODULE, ptx()?)?;
+        let quant = dev.get_or_load_custom_func(if rot { "quant_rows_i8_rot" } else { "quant_rows_i8" }, MODULE, ptx_for(&dev)?)?;
         let (qp, _g1) = q.device_ptr(&stream);
         let (sp, _g2) = xs.device_ptr(&stream);
         let xp = dev_ptr(x, xl)?;
@@ -2424,7 +2796,7 @@ impl CustomOp2 for Int8Linear {
         let n_out = if self.swiglu { n / 2 } else { n };
         let out = alloc_out(&dev, self.out, m * n_out)?;
         let op = out_ptr(&out)?;
-        let ep = dev.get_or_load_custom_func(if self.swiglu { "int8_epilogue_swiglu" } else { "int8_epilogue" }, MODULE, ptx()?)?;
+        let ep = dev.get_or_load_custom_func(if self.swiglu { "int8_epilogue_swiglu" } else { "int8_epilogue" }, MODULE, ptx_for(&dev)?)?;
         let wsp = cuda_ptr_of(&self.ws)?;
         let per_row = (self.ws.elem_count() == n && n > 1) as i32;
         let (bp, hb) = match &self.bias {
@@ -2519,7 +2891,7 @@ pub(crate) fn quant_rows_raw(
     let xs = unsafe { dev.alloc::<f32>(m)? };
     let rot2 = rotate && kind_code == 2 && k % 256 == 0 && k / 256 <= 56;
     let name = if rot2 { "quant_rows_i8_rot2" } else if rotate { "quant_rows_i8_rot" } else { "quant_rows_i8" };
-    let f = dev.get_or_load_custom_func(name, MODULE, ptx()?)?;
+    let f = dev.get_or_load_custom_func(name, MODULE, ptx_for(&dev)?)?;
     {
         let (qp, _a) = q.device_ptr(&stream);
         let (sp, _b) = xs.device_ptr(&stream);
@@ -2560,7 +2932,7 @@ impl CustomOp2 for RmsModulate {
         need_contig(xl, "rms_modulate x")?;
         let (s, c) = xl.shape().dims2()?;
         let dev = x.device().clone();
-        let f = dev.get_or_load_custom_func("rms_modulate", MODULE, ptx()?)?;
+        let f = dev.get_or_load_custom_func("rms_modulate", MODULE, ptx_for(&dev)?)?;
         let out = alloc_out(&dev, x.dtype(), s * c)?;
         let (xp, sp, op) = (dev_ptr(x, xl)?, dev_ptr(sc, scl)?, out_ptr(&out)?);
         let (wp, shp, ip) = (cuda_ptr_of(&self.w)?, cuda_ptr_of(&self.shift)?, cuda_ptr_of(&self.idx)?);
@@ -2586,7 +2958,7 @@ pub fn rms_modulate_inplace(x: &Tensor, w: &Tensor, eps: f32, scale: &Tensor, sh
     match &*st_x {
         Storage::Cuda(cx) => {
             let dev = cx.device().clone();
-            let f = dev.get_or_load_custom_func("rms_modulate", MODULE, ptx()?)?;
+            let f = dev.get_or_load_custom_func("rms_modulate", MODULE, ptx_for(&dev)?)?;
             let xp = dev_ptr(cx, lx)?;
             let wp = cuda_ptr_of(&w.to_dtype(x.dtype())?.contiguous()?)?;
             let sp = cuda_ptr_of(&scale.contiguous()?)?;
@@ -2637,17 +3009,17 @@ impl CustomOp3 for GroupNormSilu {
         let (pp, mp) = (part.device_ptr(&stream).0, mr.device_ptr(&stream).0);
         let (xp, gp, bp, op) = (dev_ptr(x, xl)?, dev_ptr(g, gl)?, dev_ptr(b, bl)?, out_ptr(&out)?);
         let (tu, cu, su, grp, split, k) = (t as u64, c as u64, s as u64, self.groups as i32, GN_SPLIT as i32, kind_of(x.dtype())?);
-        let f_part = dev.get_or_load_custom_func("gn_partial", MODULE, ptx()?)?;
+        let f_part = dev.get_or_load_custom_func("gn_partial", MODULE, ptx_for(&dev)?)?;
         let mut bd = f_part.builder();
         bd.arg(&xp).arg(&k).arg(&tu).arg(&cu).arg(&su).arg(&grp).arg(&split).arg(&pp);
         let cfg = LaunchConfig { grid_dim: ((self.groups * GN_SPLIT) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         unsafe { bd.launch(cfg) }.w()?;
-        let f_fin = dev.get_or_load_custom_func("gn_final", MODULE, ptx()?)?;
+        let f_fin = dev.get_or_load_custom_func("gn_final", MODULE, ptx_for(&dev)?)?;
         let per = (t * (c / self.groups) * s) as f64;
         let mut bd = f_fin.builder();
         bd.arg(&pp).arg(&grp).arg(&split).arg(&per).arg(&self.eps).arg(&mp);
         unsafe { bd.launch(grid_for(self.groups)) }.w()?;
-        let f_app = dev.get_or_load_custom_func("gn_silu", MODULE, ptx()?)?;
+        let f_app = dev.get_or_load_custom_func("gn_silu", MODULE, ptx_for(&dev)?)?;
         let mut bd = f_app.builder();
         bd.arg(&xp).arg(&k).arg(&tu).arg(&cu).arg(&su).arg(&grp).arg(&mp).arg(&gp).arg(&bp).arg(&op);
         unsafe { bd.launch(grid_for(n)) }.w()?;
@@ -2678,7 +3050,7 @@ impl CustomOp3 for DwTime {
         let k = wl.shape().dims2()?.1;
         let dev = x.device().clone();
         let n = t * c * h * wd;
-        let func = dev.get_or_load_custom_func("dw_time", MODULE, ptx()?)?;
+        let func = dev.get_or_load_custom_func("dw_time", MODULE, ptx_for(&dev)?)?;
         let out = alloc_out(&dev, x.dtype(), n)?;
         let (xp, wp, bp, op) = (dev_ptr(x, xl)?, dev_ptr(w, wl)?, dev_ptr(b, bl)?, out_ptr(&out)?);
         let (kind, tu, cu, su, ki) = (kind_of(x.dtype())?, t as u64, c as u64, (h * wd) as u64, k as i32);
@@ -2710,7 +3082,7 @@ impl CustomOp1 for BilinearHw {
         let (t, c, h, w) = xl.shape().dims4()?;
         let dev = x.device().clone();
         let n = t * c * self.ho * self.wo;
-        let func = dev.get_or_load_custom_func("bilinear_hw", MODULE, ptx()?)?;
+        let func = dev.get_or_load_custom_func("bilinear_hw", MODULE, ptx_for(&dev)?)?;
         let out = alloc_out(&dev, x.dtype(), n)?;
         let (xp, op) = (dev_ptr(x, xl)?, out_ptr(&out)?);
         let (kind, planes, hi, wi, ho, wo) = (kind_of(x.dtype())?, (t * c) as u64, h as i32, w as i32, self.ho as i32, self.wo as i32);
@@ -2803,8 +3175,12 @@ impl CustomOp3 for GemmW4A4Preswizzled {
             candle_core::bail!("gemm_w4a4_preswizzled requires N to be a multiple of 8 and K to be a multiple of 256 (got N={n}, K={k})");
         }
         let dev = x.device().clone();
+        let (_, cc) = crate::attn8::arch_of(&dev)?;
+        if cc < 80 {
+            candle_core::bail!("gemm_w4a4_preswizzled requires sm_80+ (detected cc={cc}); use GGUF (Q2_K/Q3_K_M) on Pascal");
+        }
 
-        let ptx_code = ptx()?;
+        let ptx_code = ptx_for(&dev)?;
         let quant_func = if self.fused_convrot {
             "quant_act_w4a4_group256_fused_convrot"
         } else {
@@ -2877,7 +3253,7 @@ pub fn copy_slice_col_inplace(dst: &Tensor, src: &Tensor, col_offset: usize) -> 
     match (&*st_dst, &*st_src) {
         (Storage::Cuda(cdst), Storage::Cuda(csrc)) => {
             let dev = cdst.device().clone();
-            let func = dev.get_or_load_custom_func("copy_slice_col", MODULE, ptx()?)?;
+            let func = dev.get_or_load_custom_func("copy_slice_col", MODULE, ptx_for(&dev)?)?;
             let dst_p = dev_ptr(cdst, l_dst)?;
             let src_p = dev_ptr(csrc, l_src)?;
             let k = kind_of(dst.dtype())?;
@@ -2909,7 +3285,7 @@ pub fn gather_groups_to_rows_inplace(dst: &Tensor, src: &Tensor, g: usize, w: us
     match (&*st_dst, &*st_src) {
         (Storage::Cuda(cdst), Storage::Cuda(csrc)) => {
             let dev = cdst.device().clone();
-            let func = dev.get_or_load_custom_func("gather_groups_to_rows", MODULE, ptx()?)?;
+            let func = dev.get_or_load_custom_func("gather_groups_to_rows", MODULE, ptx_for(&dev)?)?;
             let dst_p = dev_ptr(cdst, l_dst)?;
             let src_p = dev_ptr(csrc, l_src)?;
             let k = kind_of(dst.dtype())?;
@@ -3049,7 +3425,7 @@ pub fn dequant_gguf(raw_u8: &Tensor, gtype: crate::weights::GgmlType, out_featur
         candle_core::Device::Cuda(c) => c,
         _ => candle_core::bail!("raw tensor must be on CUDA device"),
     };
-    let func = cuda_dev.get_or_load_custom_func(kname, MODULE, ptx()?)?;
+    let func = cuda_dev.get_or_load_custom_func(kname, MODULE, ptx_for(cuda_dev)?)?;
     let cfg = LaunchConfig {
         grid_dim: (num_blocks as u32, 1, 1),
         block_dim: (block_x, 1, 1),
@@ -3078,7 +3454,7 @@ pub fn mmq_q3_k(x: &Tensor, raw_w: &Tensor, out_features: usize, in_features: us
     let wp = tensor_dev_ptr(raw_w)?;
     let yp = tensor_dev_ptr(&y)?;
 
-    let func = cuda_dev.get_or_load_custom_func("mmq_q3_k_direct", MODULE, ptx()?)?;
+    let func = cuda_dev.get_or_load_custom_func("mmq_q3_k_direct", MODULE, ptx_for(cuda_dev)?)?;
     let (mi, ni, ki) = (m as i32, out_features as i32, in_features as i32);
     let mut bld = func.builder();
     bld.arg(&xp).arg(&wp).arg(&yp).arg(&mi).arg(&ni).arg(&ki);
@@ -3114,7 +3490,7 @@ pub fn mmq_q5_k(x: &Tensor, raw_w: &Tensor, out_features: usize, in_features: us
     let wp = tensor_dev_ptr(raw_w)?;
     let yp = tensor_dev_ptr(&y)?;
 
-    let func = cuda_dev.get_or_load_custom_func("mmq_q5_k_direct", MODULE, ptx()?)?;
+    let func = cuda_dev.get_or_load_custom_func("mmq_q5_k_direct", MODULE, ptx_for(cuda_dev)?)?;
     let (mi, ni, ki) = (m as i32, out_features as i32, in_features as i32);
     let mut bld = func.builder();
     bld.arg(&xp).arg(&wp).arg(&yp).arg(&mi).arg(&ni).arg(&ki);
@@ -3150,7 +3526,7 @@ pub fn mmq_q4_k(x: &Tensor, raw_w: &Tensor, out_features: usize, in_features: us
     let wp = tensor_dev_ptr(raw_w)?;
     let yp = tensor_dev_ptr(&y)?;
 
-    let func = cuda_dev.get_or_load_custom_func("mmq_q4_k_direct", MODULE, ptx()?)?;
+    let func = cuda_dev.get_or_load_custom_func("mmq_q4_k_direct", MODULE, ptx_for(cuda_dev)?)?;
     let (mi, ni, ki) = (m as i32, out_features as i32, in_features as i32);
     let mut bld = func.builder();
     bld.arg(&xp).arg(&wp).arg(&yp).arg(&mi).arg(&ni).arg(&ki);
@@ -3186,7 +3562,7 @@ pub fn mmq_q8_0(x: &Tensor, raw_w: &Tensor, out_features: usize, in_features: us
     let wp = tensor_dev_ptr(raw_w)?;
     let yp = tensor_dev_ptr(&y)?;
 
-    let func = cuda_dev.get_or_load_custom_func("mmq_q8_0_direct", MODULE, ptx()?)?;
+    let func = cuda_dev.get_or_load_custom_func("mmq_q8_0_direct", MODULE, ptx_for(cuda_dev)?)?;
     let (mi, ni, ki) = (m as i32, out_features as i32, in_features as i32);
     let mut bld = func.builder();
     bld.arg(&xp).arg(&wp).arg(&yp).arg(&mi).arg(&ni).arg(&ki);
@@ -3225,7 +3601,7 @@ pub fn mmq_q6_k(x: &Tensor, raw_w: &Tensor, out_features: usize, in_features: us
     let wp = tensor_dev_ptr(raw_w)?;
     let yp = tensor_dev_ptr(&y)?;
 
-    let func = cuda_dev.get_or_load_custom_func("mmq_q6_k_direct", MODULE, ptx()?)?;
+    let func = cuda_dev.get_or_load_custom_func("mmq_q6_k_direct", MODULE, ptx_for(cuda_dev)?)?;
     let (mi, ni, ki) = (m as i32, out_features as i32, in_features as i32);
     let mut bld = func.builder();
     bld.arg(&xp).arg(&wp).arg(&yp).arg(&mi).arg(&ni).arg(&ki);
@@ -3261,7 +3637,7 @@ pub fn mmq_q4_0(x: &Tensor, raw_w: &Tensor, out_features: usize, in_features: us
     let wp = tensor_dev_ptr(raw_w)?;
     let yp = tensor_dev_ptr(&y)?;
 
-    let func = cuda_dev.get_or_load_custom_func("mmq_q4_0_direct", MODULE, ptx()?)?;
+    let func = cuda_dev.get_or_load_custom_func("mmq_q4_0_direct", MODULE, ptx_for(cuda_dev)?)?;
     let (mi, ni, ki) = (m as i32, out_features as i32, in_features as i32);
     let mut bld = func.builder();
     bld.arg(&xp).arg(&wp).arg(&yp).arg(&mi).arg(&ni).arg(&ki);
@@ -3297,7 +3673,7 @@ pub fn mmq_q2_k(x: &Tensor, raw_w: &Tensor, out_features: usize, in_features: us
     let wp = tensor_dev_ptr(raw_w)?;
     let yp = tensor_dev_ptr(&y)?;
 
-    let func = cuda_dev.get_or_load_custom_func("mmq_q2_k_direct", MODULE, ptx()?)?;
+    let func = cuda_dev.get_or_load_custom_func("mmq_q2_k_direct", MODULE, ptx_for(cuda_dev)?)?;
     let (mi, ni, ki) = (m as i32, out_features as i32, in_features as i32);
     let mut bld = func.builder();
     bld.arg(&xp).arg(&wp).arg(&yp).arg(&mi).arg(&ni).arg(&ki);
@@ -3333,7 +3709,7 @@ pub fn mmq_iq4_xs(x: &Tensor, raw_w: &Tensor, out_features: usize, in_features: 
     let wp = tensor_dev_ptr(raw_w)?;
     let yp = tensor_dev_ptr(&y)?;
 
-    let func = cuda_dev.get_or_load_custom_func("mmq_iq4_xs_direct", MODULE, ptx()?)?;
+    let func = cuda_dev.get_or_load_custom_func("mmq_iq4_xs_direct", MODULE, ptx_for(cuda_dev)?)?;
     let (mi, ni, ki) = (m as i32, out_features as i32, in_features as i32);
     let mut bld = func.builder();
     bld.arg(&xp).arg(&wp).arg(&yp).arg(&mi).arg(&ni).arg(&ki);
@@ -3351,4 +3727,177 @@ pub fn mmq_iq4_xs(x: &Tensor, raw_w: &Tensor, out_features: usize, in_features: 
     }.w()?;
 
     Ok(y)
+}
+
+pub fn apply_score_mask_inplace(
+    s: &Tensor,
+    q_g_lo: usize,
+    k_g_lo: usize,
+    causal: bool,
+    causal_shift: isize,
+    window: Option<usize>,
+) -> Result<()> {
+    if s.dtype() != DType::F32 { candle_core::bail!("apply_score_mask_inplace expects F32, got {:?}", s.dtype()); }
+    let (b, h, nq, nk) = s.dims4()?;
+    let bh = (b * h) as u64;
+    let total = (b * h * nq * nk) as usize;
+    let (st, l) = s.storage_and_layout();
+    need_contig(l, "apply_score_mask")?;
+    match &*st {
+        Storage::Cuda(c) => {
+            let dev = c.device().clone();
+            let func = dev.get_or_load_custom_func("apply_score_mask", MODULE, ptx_for(&dev)?)?;
+            let sp = dev_ptr(c, l)?;
+            let (nq_i, nk_i, q_i, k_i) = (nq as i32, nk as i32, q_g_lo as i32, k_g_lo as i32);
+            let (c_i, cs_i, w_i) = (if causal { 1i32 } else { 0i32 }, causal_shift as i32, window.map(|w| w as i32).unwrap_or(-1i32));
+            let mut bld = func.builder();
+            bld.arg(&sp).arg(&bh).arg(&nq_i).arg(&nk_i).arg(&q_i).arg(&k_i).arg(&c_i).arg(&cs_i).arg(&w_i);
+            unsafe { bld.launch(grid_for(total)) }.w()?;
+            Ok(())
+        }
+        _ => candle_core::bail!("apply_score_mask_inplace: cuda only"),
+    }
+}
+
+
+pub fn flash_attn_f32_d128_stats(dev: &candle_core::CudaDevice) -> Result<(i32, i32)> {
+    let func = dev.get_or_load_custom_func("flash_attn_f32_d128", MODULE, ptx_for(dev)?)?;
+    let regs = func.num_regs().w()?;
+    let local_bytes = func.local_size_bytes().w()?;
+    Ok((regs, local_bytes))
+}
+
+pub fn flash_attn_f32_d128(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f32,
+    causal: bool,
+    causal_shift: isize,
+    window: Option<usize>,
+    q_g_lo: usize,
+    k_g_lo: usize,
+) -> Result<(Tensor, Tensor)> {
+    let (b, sq, hq, d) = q.dims4()?;
+    let (bk, sk, hkv, dk) = k.dims4()?;
+    let (bv, sv, hvv, dv) = v.dims4()?;
+    if b != bk || b != bv || sk != sv || d != 128 || dk != 128 || dv != 128 {
+        candle_core::bail!("flash_attn_f32_d128 shape mismatch: q={:?} k={:?} v={:?}", q.shape(), k.shape(), v.shape());
+    }
+    if hkv == 0 || hq == 0 || hq % hkv != 0 || hkv != hvv {
+        candle_core::bail!("flash_attn_f32_d128 invalid GQA heads: hq={hq}, hkv={hkv}, hvv={hvv}");
+    }
+    if b * hq > 65535 {
+        candle_core::bail!("flash_attn_f32_d128 grid_y overflow: B*Hq={}", b * hq);
+    }
+    let q_c = q.to_dtype(DType::F32)?.contiguous()?;
+    let k_c = k.to_dtype(DType::F32)?.contiguous()?;
+    let v_c = v.to_dtype(DType::F32)?.contiguous()?;
+    if b == 0 || sq == 0 || sk == 0 || hq == 0 {
+        let o = Tensor::zeros((b, sq, hq, d), DType::F32, q.device())?;
+        let lse = Tensor::full(f32::NEG_INFINITY, (b, hq, sq, 1), q.device())?;
+        return Ok((o, lse));
+    }
+    let o = Tensor::zeros((b, sq, hq, d), DType::F32, q.device())?;
+    let lse = Tensor::zeros((b, hq, sq, 1), DType::F32, q.device())?;
+
+    let (st_q, l_q) = q_c.storage_and_layout();
+    let (st_k, l_k) = k_c.storage_and_layout();
+    let (st_v, l_v) = v_c.storage_and_layout();
+    let (st_o, l_o) = o.storage_and_layout();
+    let (st_l, l_l) = lse.storage_and_layout();
+    match (&*st_q, &*st_k, &*st_v, &*st_o, &*st_l) {
+        (Storage::Cuda(cq), Storage::Cuda(ck), Storage::Cuda(cv), Storage::Cuda(co), Storage::Cuda(cl)) => {
+            let dev = cq.device().clone();
+            let func = dev.get_or_load_custom_func("flash_attn_f32_d128", MODULE, ptx_for(&dev)?)?;
+            static ONCE_LOG: std::sync::Once = std::sync::Once::new();
+            ONCE_LOG.call_once(|| {
+                if let (Ok(r), Ok(lb)) = (func.num_regs(), func.local_size_bytes()) {
+                    println!("[flash_attn_f32_d128] sm_61 attrs: num_regs={}, local_size_bytes={}, smem=33792", r, lb);
+                }
+            });
+            let (qp, kp, vp, op, lp) = (
+                dev_ptr(cq, l_q)?, dev_ptr(ck, l_k)?, dev_ptr(cv, l_v)?,
+                dev_ptr(co, l_o)?, dev_ptr(cl, l_l)?,
+            );
+            let (bi, hqi, hkvi, sqi, ski, repi) = (
+                b as i32, hq as i32, hkv as i32, sq as i32, sk as i32, (hq / hkv) as i32,
+            );
+            let causal_i = if causal { 1i32 } else { 0i32 };
+            let causal_shift_l = causal_shift as i64;
+            let window_l = window.map(|w| w as i64).unwrap_or(-1i64);
+            let qg_l = q_g_lo as i64;
+            let kg_l = k_g_lo as i64;
+            let cfg = LaunchConfig {
+                grid_dim: (sq.div_ceil(32) as u32, (b * hq) as u32, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut bld = func.builder();
+            bld.arg(&qp).arg(&kp).arg(&vp).arg(&op).arg(&lp)
+               .arg(&bi).arg(&hqi).arg(&hkvi).arg(&sqi).arg(&ski).arg(&repi)
+               .arg(&scale).arg(&causal_i).arg(&causal_shift_l).arg(&window_l).arg(&qg_l).arg(&kg_l);
+            unsafe { bld.launch(cfg) }.w()?;
+        }
+        _ => candle_core::bail!("flash_attn_f32_d128: cuda only"),
+    }
+    drop((st_q, st_k, st_v, st_o, st_l));
+    Ok((o, lse))
+}
+
+
+pub fn online_softmax_update_f32(
+    s: &Tensor,
+    m: &Tensor,
+    l: &Tensor,
+    acc: &Tensor,
+    scale: f32,
+    q_g_lo: usize,
+    k_g_lo: usize,
+    causal: bool,
+    causal_shift: isize,
+    window: Option<usize>,
+) -> Result<()> {
+    let (b, h, nq, nk) = s.dims4()?;
+    if nk > 1024 {
+        candle_core::bail!("online_softmax_update_f32 requires nk <= 1024, got {nk}");
+    }
+    let d = acc.dim(3)?;
+    let total_rows = b * h * nq;
+    if total_rows == 0 || nk == 0 {
+        return Ok(());
+    }
+    let (st_s, l_s) = s.storage_and_layout();
+    let (st_m, l_m) = m.storage_and_layout();
+    let (st_l, l_l) = l.storage_and_layout();
+    let (st_a, l_a) = acc.storage_and_layout();
+    need_contig(l_s, "online_softmax s")?;
+    need_contig(l_m, "online_softmax m")?;
+    need_contig(l_l, "online_softmax l")?;
+    need_contig(l_a, "online_softmax acc")?;
+    match (&*st_s, &*st_m, &*st_l, &*st_a) {
+        (Storage::Cuda(cs), Storage::Cuda(cm), Storage::Cuda(cl), Storage::Cuda(ca)) => {
+            let dev = cs.device().clone();
+            let func = dev.get_or_load_custom_func("online_softmax_update_f32", MODULE, ptx_for(&dev)?)?;
+            let (sp, mp, lp, ap) = (dev_ptr(cs, l_s)?, dev_ptr(cm, l_m)?, dev_ptr(cl, l_l)?, dev_ptr(ca, l_a)?);
+            let total_rows_l = total_rows as i64;
+            let (nq_i, nk_i, d_i) = (nq as i32, nk as i32, d as i32);
+            let (qg_l, kg_l) = (q_g_lo as i64, k_g_lo as i64);
+            let causal_i = if causal { 1i32 } else { 0i32 };
+            let cs_l = causal_shift as i64;
+            let win_l = window.map(|w| w as i64).unwrap_or(-1i64);
+            let cfg = LaunchConfig {
+                grid_dim: (total_rows.min(65535) as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut bld = func.builder();
+            bld.arg(&sp).arg(&mp).arg(&lp).arg(&ap)
+               .arg(&total_rows_l).arg(&nq_i).arg(&nk_i).arg(&d_i).arg(&scale)
+               .arg(&qg_l).arg(&kg_l).arg(&causal_i).arg(&cs_l).arg(&win_l);
+            unsafe { bld.launch(cfg) }.w()?;
+        }
+        _ => candle_core::bail!("online_softmax_update_f32: cuda only"),
+    }
+    Ok(())
 }

@@ -388,7 +388,7 @@ fn ptx(arch: &str) -> Result<&'static str> {
 
 const MODULE: &str = "h3_attn8";
 
-fn arch_of(dev: &candle_core::CudaDevice) -> Result<(String, i32)> {
+pub fn arch_of(dev: &candle_core::CudaDevice) -> Result<(String, i32)> {
     use candle_core::cuda_backend::cudarc::driver::sys::CUdevice_attribute as A;
     let ctx = dev.cuda_stream().context().clone();
     let major = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR).w()?;
@@ -608,6 +608,13 @@ pub fn gemm_s8(x: &Tensor, w: &Tensor, ws: &Tensor, bias: Option<&Tensor>, swigl
 }
 
 /// Whether the tensor-core kernels in this module run on `dev` (CUDA, sm_80+).
+pub fn arch_of_device(dev: &candle_core::Device) -> Option<(String, i32)> {
+    match dev {
+        candle_core::Device::Cuda(c) => arch_of(c).ok(),
+        _ => None,
+    }
+}
+
 pub fn available_arch(dev: &candle_core::Device) -> bool {
     match dev {
         candle_core::Device::Cuda(c) => arch_of(c).map(|(_, cc)| cc >= 80).unwrap_or(false),

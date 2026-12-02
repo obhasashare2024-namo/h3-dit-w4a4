@@ -191,8 +191,8 @@ fn worker_loop(
             let mut f = File::open(&req.latent_path).context("Open latent file")?;
             let mut magic = [0u8; 8];
             f.read_exact(&mut magic)?;
-            if &magic != b"H3STG1\x01\x00" {
-                bail!("Invalid H3STG1 bundle magic");
+            if &magic != b"H3STG1\x01\x00" && &magic != b"H3STG2\x01\x00" {
+                bail!("Invalid H3 bundle magic: {:?}", magic);
             }
 
             let mut header = [0i32; 4];
@@ -212,11 +212,36 @@ fn worker_loop(
             let token_tags_t = read_h3lt_tensor(&mut f, &Device::Cpu)?;
             let vid_lat = read_h3lt_tensor(&mut f, &dev)?;
             let aud_lat = read_h3lt_tensor(&mut f, &dev)?;
-            let kf_lat = read_h3lt_tensor(&mut f, &dev)?;
-
-            let mut kf_idx_bytes = [0u8; 4];
-            f.read_exact(&mut kf_idx_bytes)?;
-            let kf_idx = i32::from_le_bytes(kf_idx_bytes) as usize;
+            let keyframes = if &magic == b"H3STG2\x01\x00" {
+                let mut num_kf_bytes = [0u8; 4];
+                f.read_exact(&mut num_kf_bytes)?;
+                let num_kf = i32::from_le_bytes(num_kf_bytes) as usize;
+                println!("[server_9411] H3STG2 Multi-Keyframe mode: reading {} keyframes...", num_kf);
+                let mut kfs = Vec::with_capacity(num_kf);
+                for i in 0..num_kf {
+                    let kf_lat = read_h3lt_tensor(&mut f, &dev)?;
+                    let mut kf_idx_bytes = [0u8; 4];
+                    f.read_exact(&mut kf_idx_bytes)?;
+                    let kf_idx = i32::from_le_bytes(kf_idx_bytes) as usize;
+                    println!("[server_9411] Keyframe #{}: frame_index={}, shape={:?}", i, kf_idx, kf_lat.dims());
+                    kfs.push(KeyframeCond {
+                        frame_index: kf_idx,
+                        video: Some(kf_lat),
+                        audio: None,
+                    });
+                }
+                kfs
+            } else {
+                let kf_lat = read_h3lt_tensor(&mut f, &dev)?;
+                let mut kf_idx_bytes = [0u8; 4];
+                f.read_exact(&mut kf_idx_bytes)?;
+                let kf_idx = i32::from_le_bytes(kf_idx_bytes) as usize;
+                vec![KeyframeCond {
+                    frame_index: kf_idx,
+                    video: Some(kf_lat),
+                    audio: None,
+                }]
+            };
 
             let token_tags_vec: Vec<u32> = token_tags_t.to_vec1::<f32>()?.iter().map(|&x| {
                 if x > 0.0 && x < 1e-30 {
@@ -230,11 +255,7 @@ fn worker_loop(
             let cond = DitCond {
                 text: context,
                 tags: Some(token_tags_vec),
-                keyframes: vec![KeyframeCond {
-                    frame_index: kf_idx,
-                    video: Some(kf_lat),
-                    audio: None,
-                }],
+                keyframes,
                 refs: vec![],
                 seed: req.seed,
                 visual_cond_noise_aug: 0.999,

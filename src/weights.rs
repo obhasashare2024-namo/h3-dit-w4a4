@@ -1391,14 +1391,26 @@ impl QLinear {
         if matches!(self.fmt, QFormat::Int8 { .. }) && dev.is_metal() && self.in_features % 64 == 0 {
             return Ok(Prepared::Mlx(crate::apple::Int8Weight::new(&raw.w, &self.scale.as_ref().unwrap().get(dev)?)?));
         }
+        let is_ampere = crate::attn8::arch_of_device(dev).map(|(_, cc)| cc >= 80).unwrap_or(false);
+        if !is_ampere && dev.is_cuda() {
+            if matches!(self.fmt, QFormat::AmpereW4A4Preswizzled { .. } | QFormat::AmpereW4A8Preswizzled { .. }) {
+                anyhow::bail!("Ampere pre-swizzled model requires sm_80+ GPU; use GGUF (Q2_K/Q3_K_M) on sm_61");
+            }
+            if mmq_enabled() {
+                static WARNED_MMQ: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                WARNED_MMQ.get_or_init(|| {
+                    eprintln!("[weights] WARN: H3_MMQ=1 ignored on cc < 80; falling back to dequant_raw({dtype:?}) + cuBLAS SGEMM");
+                });
+            }
+        }
         Ok(match &self.fmt {
-            QFormat::AmpereW4A4Preswizzled { .. } if dev.is_cuda() => Prepared::W4A4(raw),
-            QFormat::AmpereW4A8Preswizzled { .. } if dev.is_cuda() => Prepared::Int8(raw),
-            QFormat::Int8 { .. } if int8_enabled() && dev.is_cuda() => Prepared::Int8(raw),
-            QFormat::GgufQuant { gtype: GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::IQ4XS } if mmq_enabled() && dev.is_cuda() && dtype == DType::BF16 => {
+            QFormat::AmpereW4A4Preswizzled { .. } if dev.is_cuda() && is_ampere => Prepared::W4A4(raw),
+            QFormat::AmpereW4A8Preswizzled { .. } if dev.is_cuda() && is_ampere => Prepared::Int8(raw),
+            QFormat::Int8 { .. } if int8_enabled() && dev.is_cuda() && is_ampere => Prepared::Int8(raw),
+            QFormat::GgufQuant { gtype: GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::IQ4XS } if mmq_enabled() && dev.is_cuda() && is_ampere && dtype == DType::BF16 => {
                 Prepared::Mmq(raw)
             }
-            QFormat::AsymW4A8 { codebook, .. } if int8_enabled() && dev.is_cuda() => {
+            QFormat::AsymW4A8 { codebook, .. } if int8_enabled() && dev.is_cuda() && is_ampere => {
                 let cb = codebook.get(dev)?;
                 let s_rel = raw.bs.as_ref().context("AsymW4A8 requires s_rel")?;
                 let w_i8 = kernels::dequant_w4a8_to_i8(&raw.w, s_rel, &cb, self.in_features)?;

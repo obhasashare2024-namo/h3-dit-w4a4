@@ -643,7 +643,28 @@ impl Dit {
     pub fn load(path: &str, dev: &Device, mem: &MemoryConfig, lora: Option<(&Lora, f64)>) -> Result<Self> {
         let f = SafeFile::open(path)?;
         let cfg = DitConfig::detect(&f)?;
-        let dtype = DType::BF16;
+        let cc_info = crate::attn8::arch_of_device(dev);
+        let is_ampere = cc_info.as_ref().map(|(_, cc)| *cc >= 80).unwrap_or(true);
+        let dtype = match std::env::var("H3_DTYPE").ok().as_deref() {
+            Some("f32") | Some("F32") => DType::F32,
+            Some("f16") | Some("F16") => DType::F16,
+            Some("bf16") | Some("BF16") => {
+                if !is_ampere {
+                    anyhow::bail!("H3_DTYPE=bf16 is unsupported on GPU cc < 80 (sm_61)");
+                }
+                DType::BF16
+            }
+            Some(other) => anyhow::bail!("Invalid H3_DTYPE={other:?}; expected f32|bf16|f16"),
+            None => if is_ampere { DType::BF16 } else { DType::F32 },
+        };
+        let arch_label = cc_info.map(|(a, _)| a).unwrap_or_else(|| "cpu/other".to_string());
+        println!(
+            "[Dit::load] arch={}, dtype={:?}, flash_attn={}, mmq={}",
+            arch_label,
+            dtype,
+            cfg!(feature = "flash-attn"),
+            crate::weights::mmq_enabled() && is_ampere
+        );
         log::info(&format!(
             "DiT: {} blocks, hidden {}, {} heads x {}, adaln {}",
             cfg.layers,
@@ -1065,7 +1086,11 @@ impl Dit {
         } else {
             if tokens > 95000 { return 28; } else if tokens > 65000 { return 14; } else if tokens > 30000 { return 4; }
         }
-        let qkv_bytes = 3 * tokens * self.cfg.hidden * 2;
+        if !crate::attn8::available_arch(&self.dev) && self.dev.is_cuda() && lin.loras.is_empty() && !lin.interleaved && lin.block_scale.is_none() {
+            let min_g = if free_vram_attn < 3_500_000_000 { 8 } else { 4 };
+            return (min_g..=self.cfg.heads).find(|g| self.cfg.heads % g == 0).unwrap_or(1);
+        }
+        let qkv_bytes = 3 * tokens * self.cfg.hidden * self.dtype.size_in_bytes();
         let is_w4a4 = matches!(lin.fmt, crate::weights::QFormat::AmpereW4A4Preswizzled { .. });
         let is_attn8 = crate::attn8::available_arch(&self.dev);
         let ok = (is_w4a4 || is_attn8) && lin.loras.is_empty() && !lin.interleaved && lin.block_scale.is_none() && self.cfg.head_dim == 128;
@@ -1102,7 +1127,7 @@ impl Dit {
         let (hg, w) = (h / groups, h / groups * d);
         let s = n1.dim(0)?;
         let inner = h * d;
-        let att_bytes_calc = s * inner * 2;
+        let att_bytes_calc = s * inner * self.dtype.size_in_bytes();
         let force_gpu_att = std::env::var("H3_FORCE_GPU_ATT").map(|v| v == "1" || v == "true").unwrap_or(false);
         println!("[attend_factorized] entered: s={}, free VRAM={:.2} GB", s, crate::config::vram_info().unwrap_or((0,0)).0 as f64 / 1e9);
         let (offload_att, offload_mid) = if s > 30000 {
@@ -1141,7 +1166,7 @@ impl Dit {
         };
 
         let pinned_att = if offload_att {
-            Some(crate::pinned_att::get_or_create_pinned_att(s, groups, w)?)
+            Some(crate::pinned_att::get_or_create_pinned_att(s, groups, w, self.dtype.size_in_bytes())?)
         } else {
             None
         };
@@ -1227,13 +1252,13 @@ impl Dit {
             qkv.rows(r0, w, &self.dev)?.forward_raw(&n1, &r_qkv.rows(r0, w)?, chunk)
         };
         let (free_vram_att, _) = crate::config::vram_info().unwrap_or((0, 0));
-        let att_bytes_calc = s * inner * 2;
+        let att_bytes_calc = s * inner * self.dtype.size_in_bytes();
         let force_gpu_att = std::env::var("H3_FORCE_GPU_ATT").map(|v| v == "1" || v == "true").unwrap_or(false);
         let offload_att = !force_gpu_att && (s > 140000 || (s > 30000 && free_vram_att < att_bytes_calc + 1_000_000_000));
         println!("[attend_grouped_qkv] start: s={}, groups={}, w={}, offload_att={}", s, groups, w, offload_att);
         let pinned_att = if offload_att {
             println!("[attend_grouped_qkv] Using Phase 3.2b-lite Pinned Host Attention Buffer (Zero CPU Cat)");
-            Some(crate::pinned_att::get_or_create_pinned_att(s, groups, w)?)
+            Some(crate::pinned_att::get_or_create_pinned_att(s, groups, w, self.dtype.size_in_bytes())?)
         } else {
             None
         };

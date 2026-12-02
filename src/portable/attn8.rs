@@ -1,5 +1,8 @@
 //! CUDA fast paths are unavailable on this backend. Attention uses MLX SDPA via ops.
 use candle_core::{Device, Result, Tensor};
+pub fn arch_of_device(_: &Device) -> Option<(String, i32)> {
+    None
+}
 pub fn available_arch(_: &Device) -> bool {
     false
 }

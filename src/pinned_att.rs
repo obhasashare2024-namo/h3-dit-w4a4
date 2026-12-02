@@ -1,7 +1,7 @@
 //! Pinned Host Attention Buffer for long-sequence DiT execution (Phase 3.2b-lite).
 //!
 //! Allocates a reusable page-locked host memory pool via `cuMemHostAlloc` with Group-Major layout:
-//! `[G=28, S, W=256]` in FP16 (2.62 GB for S=182581).
+//! `[G, S, W]` in `elem_bytes` (2 for FP16/BF16, 4 for F32).
 //! Eliminates CPU-side `Tensor::cat` and pageable memory stalling.
 
 use candle_core::cuda_backend::cudarc::driver::sys;
@@ -10,18 +10,20 @@ use std::sync::{Arc, Mutex};
 
 pub struct PinnedAttBuffer {
     ptr: *mut u8,
+    #[allow(dead_code)]
     total_bytes: usize,
     pub s: usize,
     pub groups: usize,
     pub w: usize,
+    pub elem_bytes: usize,
 }
 
 unsafe impl Send for PinnedAttBuffer {}
 unsafe impl Sync for PinnedAttBuffer {}
 
 impl PinnedAttBuffer {
-    pub fn new(s: usize, groups: usize, w: usize) -> Result<Self> {
-        let total_bytes = groups * s * w * 2; // FP16 = 2 bytes
+    pub fn new(s: usize, groups: usize, w: usize, elem_bytes: usize) -> Result<Self> {
+        let total_bytes = groups * s * w * elem_bytes;
         let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
         unsafe {
             let res = sys::cuMemHostAlloc(&mut ptr, total_bytes, 0x01); // CU_MEMHOSTALLOC_PORTABLE
@@ -29,24 +31,25 @@ impl PinnedAttBuffer {
                 candle_core::bail!("cuMemHostAlloc failed with error code {:?}", res);
             }
         }
-        println!("[PinnedAttBuffer] Allocated {:.2} GB pinned host memory (S={}, G={}, W={})",
-                 total_bytes as f64 / 1e9, s, groups, w);
+        println!("[PinnedAttBuffer] Allocated {:.2} GB pinned host memory (S={}, G={}, W={}, elem_bytes={})",
+                 total_bytes as f64 / 1e9, s, groups, w, elem_bytes);
         Ok(Self {
             ptr: ptr as *mut u8,
             total_bytes,
             s,
             groups,
             w,
+            elem_bytes,
         })
     }
 
     pub fn host_ptr(&self, g: usize) -> *mut u8 {
-        let bytes_per_group = self.s * self.w * 2;
+        let bytes_per_group = self.s * self.w * self.elem_bytes;
         unsafe { self.ptr.add(g * bytes_per_group) }
     }
 
     pub fn host_ptr_offset(&self, g: usize, st: usize) -> *const u8 {
-        let offset = (g * self.s + st) * self.w * 2;
+        let offset = (g * self.s + st) * self.w * self.elem_bytes;
         unsafe { self.ptr.add(offset) as *const u8 }
     }
 
@@ -64,10 +67,10 @@ impl PinnedAttBuffer {
         Ok(())
     }
 
-    /// Asynchronously fetch 28 panels for row chunk [st..st+n] from Host to GPU staging,
+    /// Asynchronously fetch panels for row chunk [st..st+n] from Host to GPU staging,
     /// then execute gather kernel to produce [n, groups * w] continuous GPU tensor.
     pub fn fetch_chunk_gathered(&self, st: usize, n: usize, staging: &Tensor, dst_gathered: &Tensor) -> Result<()> {
-        let bytes_per_panel = n * self.w * 2;
+        let bytes_per_panel = n * self.w * self.elem_bytes;
         for g in 0..self.groups {
             let host_src = self.host_ptr_offset(g, st);
             let dst_byte_offset = g * bytes_per_panel;
@@ -79,7 +82,7 @@ impl PinnedAttBuffer {
 
     /// Asynchronously fetch row chunk [st..st+n] from Host to GPU staging on a dedicated CUDA stream
     pub fn fetch_chunk_staging_stream(&self, st: usize, n: usize, staging: &Tensor, stream: sys::CUstream) -> Result<()> {
-        let bytes_per_panel = n * self.w * 2;
+        let bytes_per_panel = n * self.w * self.elem_bytes;
         for g in 0..self.groups {
             let host_src = self.host_ptr_offset(g, st);
             let dst_byte_offset = g * bytes_per_panel;
@@ -101,14 +104,14 @@ impl Drop for PinnedAttBuffer {
 
 static PINNED_ATT: Mutex<Option<Arc<PinnedAttBuffer>>> = Mutex::new(None);
 
-pub fn get_or_create_pinned_att(s: usize, groups: usize, w: usize) -> Result<Arc<PinnedAttBuffer>> {
+pub fn get_or_create_pinned_att(s: usize, groups: usize, w: usize, elem_bytes: usize) -> Result<Arc<PinnedAttBuffer>> {
     let mut g = PINNED_ATT.lock().unwrap();
     if let Some(ref buf) = *g {
-        if buf.s == s && buf.groups == groups && buf.w == w {
+        if buf.s == s && buf.groups == groups && buf.w == w && buf.elem_bytes == elem_bytes {
             return Ok(buf.clone());
         }
     }
-    let buf = Arc::new(PinnedAttBuffer::new(s, groups, w)?);
+    let buf = Arc::new(PinnedAttBuffer::new(s, groups, w, elem_bytes)?);
     *g = Some(buf.clone());
     Ok(buf)
 }

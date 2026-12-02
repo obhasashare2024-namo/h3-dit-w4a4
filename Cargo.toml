@@ -104,3 +104,6 @@ required-features = ["serve", "cuda"]
 name = "server_5a"
 path = "src/bin/server_5a.rs"
 required-features = ["serve", "cuda"]
+
+[patch.crates-io]
+candle-kernels = { path = "vendor/candle-kernels" }
