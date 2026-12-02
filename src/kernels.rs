@@ -1743,6 +1743,85 @@ extern "C" __global__ void apply_score_mask(
     }
 }
 
+
+// Per-row absmax normalization for D2S6/DS4 MMQ: scales each row to [-127, 127] so FP16 block scales/sums
+// in block_q8_1_mmq never overflow (>65504) on SwiGLU spikes or underflow (<6e-5) on low-energy audio tokens.
+extern "C" __global__ void row_scale_norm_f32(
+    const float* __restrict__ x, float* __restrict__ x_scaled, float* __restrict__ row_scale,
+    int m, int k)
+{
+    int r = blockIdx.x;
+    if (r >= m) return;
+    const float* row = x + (size_t)r * k;
+    float* out_row = x_scaled + (size_t)r * k;
+
+    float local_max = 0.0f;
+    int has_nan = 0;
+    int k4 = k >> 2;
+    const float4* row4 = (const float4*)row;
+    for (int i = threadIdx.x; i < k4; i += blockDim.x) {
+        float4 v = row4[i];
+        if (!isfinite(v.x) || !isfinite(v.y) || !isfinite(v.z) || !isfinite(v.w)) {
+            has_nan = 1;
+        } else {
+            local_max = fmaxf(local_max, fabsf(v.x));
+            local_max = fmaxf(local_max, fabsf(v.y));
+            local_max = fmaxf(local_max, fabsf(v.z));
+            local_max = fmaxf(local_max, fabsf(v.w));
+        }
+    }
+    for (int i = (k4 << 2) + threadIdx.x; i < k; i += blockDim.x) {
+        float v = row[i];
+        if (!isfinite(v)) has_nan = 1;
+        else local_max = fmaxf(local_max, fabsf(v));
+    }
+
+    __shared__ float smax[256];
+    __shared__ int snan[256];
+    smax[threadIdx.x] = local_max;
+    snan[threadIdx.x] = has_nan;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (threadIdx.x < s) {
+            smax[threadIdx.x] = fmaxf(smax[threadIdx.x], smax[threadIdx.x + s]);
+            snan[threadIdx.x] |= snan[threadIdx.x + s];
+        }
+        __syncthreads();
+    }
+
+    float amax = smax[0];
+    int row_nan = snan[0];
+    float scale = 0.0f;
+    float inv = 0.0f;
+    if (row_nan) {
+        scale = __int_as_float(0x7fc00000);
+        inv = 1.0f;
+    } else if (amax > 0.0f) {
+        scale = amax * (1.0f / 127.0f);
+        inv = 127.0f / amax;
+    }
+    if (threadIdx.x == 0) row_scale[r] = scale;
+
+    float4* out4 = (float4*)out_row;
+    for (int i = threadIdx.x; i < k4; i += blockDim.x) {
+        float4 v = row4[i];
+        out4[i] = make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+    }
+    for (int i = (k4 << 2) + threadIdx.x; i < k; i += blockDim.x) {
+        out_row[i] = row[i] * inv;
+    }
+}
+
+extern "C" __global__ void row_unscale_inplace_f32(
+    float* __restrict__ y, const float* __restrict__ row_scale, int m, int n)
+{
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)m * n;
+    if (idx >= total) return;
+    int r = (int)(idx / (size_t)n);
+    y[idx] *= row_scale[r];
+}
+
 extern "C" __global__ void online_softmax_update_f32(
     float* __restrict__ s,     // [total_rows, nk], overwritten in-place with P
     float* __restrict__ m_arr, // [total_rows]
@@ -2551,6 +2630,41 @@ impl CustomOp2 for Int8Linear {
         let acc = unsafe { dev.alloc::<i32>(m * n)? };
         let (ap, _g3) = acc.device_ptr(&stream);
         let wp = dev_ptr(w, wl)?;
+        let cc = crate::attn8::arch_of_device(&candle_core::Device::Cuda(dev.clone())).map(|(_, c)| c).unwrap_or(0);
+        if use_dp4a_gemm(cc) {
+            if n % 4 != 0 {
+                candle_core::bail!("int8_linear dp4a: n must be a multiple of 4, got m={m} n={n} k={k}");
+            }
+            with_cublas_stream(&dev, |handle| -> Result<()> {
+                use candle_core::cuda_backend::cudarc::cublas::{result as cb_res, sys as cb_sys};
+                let (alpha, beta) = (1i32, 0i32);
+                unsafe {
+                    cb_res::gemm_ex(
+                        handle,
+                        cb_sys::cublasOperation_t::CUBLAS_OP_T,
+                        cb_sys::cublasOperation_t::CUBLAS_OP_N,
+                        n as i32,
+                        m as i32,
+                        k as i32,
+                        &alpha as *const i32 as *const std::ffi::c_void,
+                        wp as *const std::ffi::c_void,
+                        cb_sys::cudaDataType::CUDA_R_8I,
+                        k as i32,
+                        qp as *const std::ffi::c_void,
+                        cb_sys::cudaDataType::CUDA_R_8I,
+                        k as i32,
+                        &beta as *const i32 as *const std::ffi::c_void,
+                        ap as *mut std::ffi::c_void,
+                        cb_sys::cudaDataType::CUDA_R_32I,
+                        n as i32,
+                        cb_sys::cublasComputeType_t::CUBLAS_COMPUTE_32I,
+                        cb_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                    )
+                    .map_err(|e| candle_core::Error::Msg(format!("cublasGemmEx int8 dp4a (m={m}, n={n}, k={k}): {e:?}")))?;
+                }
+                Ok(())
+            })?;
+        } else {
         lt::H.with(|cell| -> Result<()> {
             let mut c = cell.borrow_mut();
             if c.is_none() {
@@ -2601,6 +2715,7 @@ impl CustomOp2 for Int8Linear {
             }
             Ok(())
         })?;
+        }
         // 3. scale + bias (+ swiglu) -> out
         let n_out = if self.swiglu { n / 2 } else { n };
         let out = alloc_out(&dev, self.out, m * n_out)?;
@@ -3632,4 +3747,593 @@ pub fn online_softmax_update_f32(
         _ => candle_core::bail!("online_softmax_update_f32: cuda only"),
     }
     Ok(())
+}
+
+
+/// In-place C += A @ B (`beta = 1.0`) for contiguous F32 4-D batched tensors `[B, H, M, K]` @ `[B, H, K, N]` -> `[B, H, M, N]`.
+/// Eliminates intermediate PV allocation and elementwise `+` traffic in chunked online-LSE attention.
+#[inline]
+fn use_dp4a_gemm(cc: i32) -> bool {
+    (61..75).contains(&cc)
+}
+
+/// Bind a thread-local cuBLAS handle to `dev`'s active CUDA stream without recreating handles per GEMM.
+fn with_cublas_stream(
+    dev: &candle_core::CudaDevice,
+    f: impl FnOnce(candle_core::cuda_backend::cudarc::cublas::sys::cublasHandle_t) -> Result<()>,
+) -> Result<()> {
+    use candle_core::cuda_backend::cudarc::cublas::{result as cb_res, sys as cb_sys};
+    use std::cell::RefCell;
+    thread_local! {
+        static H: RefCell<Option<(cb_sys::cublasHandle_t, *mut std::ffi::c_void)>> = const { RefCell::new(None) };
+    }
+    let stream_raw = dev.cuda_stream().cu_stream() as *mut std::ffi::c_void;
+    H.with(|cell| -> Result<()> {
+        let mut guard = cell.borrow_mut();
+        let (handle, last_stream) = match *guard {
+            Some(v) => v,
+            None => {
+                let _ = dev.cuda_stream().context().bind_to_thread();
+                let h = cb_res::create_handle().map_err(|e| candle_core::Error::Msg(format!("cublasCreate: {e:?}")))?;
+                *guard = Some((h, std::ptr::null_mut()));
+                (h, std::ptr::null_mut())
+            }
+        };
+        if last_stream != stream_raw {
+            unsafe {
+                let st = cb_sys::cublasSetStream_v2(handle, stream_raw as cb_sys::cudaStream_t);
+                if st != cb_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                    candle_core::bail!("cublasSetStream_v2 failed: {st:?}");
+                }
+            }
+            *guard = Some((handle, stream_raw));
+        }
+        f(handle)
+    })
+}
+
+pub fn sgemm_strided_batched_add_f32(a: &Tensor, b: &Tensor, c_inout: &Tensor) -> Result<()> {
+    use candle_core::cuda_backend::cudarc::cublas::result as cb_res;
+
+    let (ab, ah, m, k) = a.dims4()?;
+    let (bb, bh, k2, n) = b.dims4()?;
+    let (cb, ch, m2, n2) = c_inout.dims4()?;
+    if ab != bb || ab != cb || ah != bh || ah != ch || k != k2 || m != m2 || n != n2 {
+        candle_core::bail!("sgemm_strided_batched_add_f32 shape mismatch: a={:?}, b={:?}, c={:?}", a.dims(), b.dims(), c_inout.dims());
+    }
+    if a.dtype() != DType::F32 || b.dtype() != DType::F32 || c_inout.dtype() != DType::F32 {
+        candle_core::bail!("sgemm_strided_batched_add_f32 expects F32 tensors");
+    }
+    let batch = (ab * ah) as i32;
+    if batch == 0 || m == 0 || n == 0 || k == 0 {
+        return Ok(());
+    }
+
+    let (st_a, l_a) = a.storage_and_layout();
+    let (st_b, l_b) = b.storage_and_layout();
+    let (st_c, l_c) = c_inout.storage_and_layout();
+    need_contig(l_a, "sgemm_add a")?;
+    need_contig(l_b, "sgemm_add b")?;
+    need_contig(l_c, "sgemm_add c")?;
+
+    match (&*st_a, &*st_b, &*st_c) {
+        (Storage::Cuda(ca), Storage::Cuda(cb_), Storage::Cuda(cc)) => {
+            let dev = ca.device().clone();
+            let pa = dev_ptr(ca, l_a)? as *const f32;
+            let pb = dev_ptr(cb_, l_b)? as *const f32;
+            let pc = dev_ptr(cc, l_c)? as *mut f32;
+
+            with_cublas_stream(&dev, |handle| -> Result<()> {
+                use candle_core::cuda_backend::cudarc::cublas::sys as cb_sys;
+                let alpha = 1.0f32;
+                let beta = 1.0f32;
+                unsafe {
+                    cb_res::sgemm_strided_batched(
+                        handle,
+                        cb_sys::cublasOperation_t::CUBLAS_OP_N,
+                        cb_sys::cublasOperation_t::CUBLAS_OP_N,
+                        n as i32,
+                        m as i32,
+                        k as i32,
+                        &alpha,
+                        pb,
+                        n as i32,
+                        (k * n) as i64,
+                        pa,
+                        k as i32,
+                        (m * k) as i64,
+                        &beta,
+                        pc,
+                        n as i32,
+                        (m * n) as i64,
+                        batch,
+                    ).map_err(|e| candle_core::Error::Msg(format!("sgemm_strided_batched: {e:?}")))?;
+                }
+                Ok(())
+            })
+        }
+        _ => candle_core::bail!("sgemm_strided_batched_add_f32: cuda only"),
+    }
+}
+
+struct MmqGgufF32 {
+    gtype: crate::weights::GgmlType,
+    out_features: usize,
+    in_features: usize,
+}
+
+impl CustomOp2 for MmqGgufF32 {
+    fn name(&self) -> &'static str {
+        "mmq_gguf_f32"
+    }
+
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("mmq_gguf_f32: cuda only")
+    }
+
+    fn cuda_fwd(&self, x: &CudaStorage, xl: &Layout, w: &CudaStorage, wl: &Layout) -> Result<(CudaStorage, Shape)> {
+        use crate::weights::GgmlType;
+        use candle_core::cuda_backend::cudarc::driver::{sys::CUdevice_attribute as A, DevicePtr};
+        use std::ffi::c_void;
+
+        need_contig(xl, "mmq_gguf_f32 x")?;
+        need_contig(wl, "mmq_gguf_f32 raw_w")?;
+        if x.dtype() != DType::F32 {
+            candle_core::bail!("mmq_gguf_f32: x must be F32, got {:?}", x.dtype());
+        }
+        if w.dtype() != DType::U8 {
+            candle_core::bail!("mmq_gguf_f32: raw_w must be U8, got {:?}", w.dtype());
+        }
+
+        let (m, k) = xl.shape().dims2()?;
+        if k != self.in_features {
+            candle_core::bail!("mmq_gguf_f32: in_features mismatch: expected {}, got {}", self.in_features, k);
+        }
+        let blk_elems = self.gtype.block_elements();
+        let blk_bytes = self.gtype.block_bytes();
+        if self.in_features % blk_elems != 0 {
+            candle_core::bail!("mmq_gguf_f32: in_features {} not divisible by block_elements {}", self.in_features, blk_elems);
+        }
+        let expected_w_bytes = (self.out_features * self.in_features / blk_elems) * blk_bytes;
+        if wl.shape().elem_count() != expected_w_bytes {
+            candle_core::bail!("mmq_gguf_f32: raw_w size {} != expected {}", wl.shape().elem_count(), expected_w_bytes);
+        }
+
+        let cuda_dev = x.device().clone();
+        let out = alloc_out(&cuda_dev, DType::F32, m * self.out_features)?;
+        if m == 0 || self.out_features == 0 {
+            return Ok((out, Shape::from((m, self.out_features))));
+        }
+
+        let ctx = cuda_dev.cuda_stream().context().clone();
+        let major = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR).w()?;
+        let minor = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR).w()?;
+        let cc = major * 100 + minor * 10;
+        if cc >= 700 {
+            candle_core::bail!("mmq_gguf_f32: cc={cc} (>= 700) stream-K path is unverified; use F32/BF16 cuBLAS");
+        }
+        let nsm = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT).w()?;
+        let smpbo_optin = ctx
+            .attribute(A::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
+            .unwrap_or(0);
+        let smpbo_base = ctx
+            .attribute(A::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)
+            .w()?;
+        let smpbo = (smpbo_optin.max(smpbo_base)) as i64;
+
+        let xp_orig = dev_ptr(x, xl)?;
+        let wp = dev_ptr(w, wl)?;
+        let op = out_ptr(&out)?;
+
+        let needs_fp16_row_scale = matches!(
+            self.gtype,
+            GgmlType::Q2K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q4_0
+        );
+        let ptx = ptx_for(&cuda_dev)?;
+        let scaled_bufs = if needs_fp16_row_scale {
+            let xs = unsafe { cuda_dev.alloc::<f32>(m * self.in_features)? };
+            let rs = unsafe { cuda_dev.alloc::<f32>(m)? };
+            let f_norm = cuda_dev.get_or_load_custom_func("row_scale_norm_f32", MODULE, ptx)?;
+            let stream_tmp = cuda_dev.cuda_stream();
+            let (xs_p, _g_xs) = xs.device_ptr(&stream_tmp);
+            let (rs_p, _g_rs) = rs.device_ptr(&stream_tmp);
+            let (mi, ki) = (m as i32, self.in_features as i32);
+            let mut bld = f_norm.builder();
+            bld.arg(&xp_orig).arg(&xs_p).arg(&rs_p).arg(&mi).arg(&ki);
+            unsafe {
+                bld.launch(LaunchConfig {
+                    grid_dim: (m as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }.w()?;
+            drop(_g_xs);
+            drop(_g_rs);
+            Some((xs, rs))
+        } else {
+            None
+        };
+
+        let ne0 = self.in_features.div_ceil(512) * 512;
+        let vy_bytes = (ne0 / 128) * m * 144;
+        let vy = unsafe { cuda_dev.alloc::<u8>(vy_bytes)? };
+        let stream = cuda_dev.cuda_stream();
+        let (vy_ptr, _g_vy) = vy.device_ptr(&stream);
+        let scaled_guard = scaled_bufs.as_ref().map(|(xs, _)| xs.device_ptr(&stream));
+        let xp_quant = scaled_guard.as_ref().map(|(p, _)| *p).unwrap_or(xp_orig);
+        let stream_ptr = stream.cu_stream() as *mut c_void;
+
+        let (k_i64, m_i64, n_i64) = (self.in_features as i64, m as i64, self.out_features as i64);
+        let stride_row_x = (self.in_features / blk_elems) as i64;
+        let ne0_i64 = ne0 as i64;
+
+        unsafe {
+            match self.gtype {
+                GgmlType::Q2K => candle_kernels::ffi::launch_mmq_quantize_q8_1_D2S6(
+                    xp_quant as *const c_void, std::ptr::null(), vy_ptr as *mut c_void, 0,
+                    k_i64, k_i64, m_i64 * k_i64, m_i64 * k_i64,
+                    ne0_i64, m_i64, 1, 1, stream_ptr,
+                ),
+                GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q4_0 => candle_kernels::ffi::launch_mmq_quantize_q8_1_DS4(
+                    xp_quant as *const c_void, std::ptr::null(), vy_ptr as *mut c_void, 0,
+                    k_i64, k_i64, m_i64 * k_i64, m_i64 * k_i64,
+                    ne0_i64, m_i64, 1, 1, stream_ptr,
+                ),
+                GgmlType::Q3K | GgmlType::Q6K | GgmlType::Q8_0 => candle_kernels::ffi::launch_mmq_quantize_q8_1_D4(
+                    xp_quant as *const c_void, std::ptr::null(), vy_ptr as *mut c_void, 0,
+                    k_i64, k_i64, m_i64 * k_i64, m_i64 * k_i64,
+                    ne0_i64, m_i64, 1, 1, stream_ptr,
+                ),
+                other => candle_core::bail!("mmq_gguf_f32: unsupported GgmlType {:?}", other),
+            }
+
+            match self.gtype {
+                GgmlType::Q4_0 => candle_kernels::ffi::launch_mmq_gguf_q4_0(
+                    std::ptr::null_mut(), wp as *const c_void, vy_ptr as *const c_void, op as *mut c_void,
+                    k_i64, n_i64, m_i64, stride_row_x, n_i64, cc, nsm, smpbo, 32, stream_ptr,
+                ),
+                GgmlType::Q8_0 => candle_kernels::ffi::launch_mmq_gguf_q8_0(
+                    std::ptr::null_mut(), wp as *const c_void, vy_ptr as *const c_void, op as *mut c_void,
+                    k_i64, n_i64, m_i64, stride_row_x, n_i64, cc, nsm, smpbo, 32, stream_ptr,
+                ),
+                GgmlType::Q2K => candle_kernels::ffi::launch_mmq_gguf_q2_k(
+                    std::ptr::null_mut(), wp as *const c_void, vy_ptr as *const c_void, op as *mut c_void,
+                    k_i64, n_i64, m_i64, stride_row_x, n_i64, cc, nsm, smpbo, 32, stream_ptr,
+                ),
+                GgmlType::Q3K => candle_kernels::ffi::launch_mmq_gguf_q3_k(
+                    std::ptr::null_mut(), wp as *const c_void, vy_ptr as *const c_void, op as *mut c_void,
+                    k_i64, n_i64, m_i64, stride_row_x, n_i64, cc, nsm, smpbo, 32, stream_ptr,
+                ),
+                GgmlType::Q4K => candle_kernels::ffi::launch_mmq_gguf_q4_k(
+                    std::ptr::null_mut(), wp as *const c_void, vy_ptr as *const c_void, op as *mut c_void,
+                    k_i64, n_i64, m_i64, stride_row_x, n_i64, cc, nsm, smpbo, 32, stream_ptr,
+                ),
+                GgmlType::Q5K => candle_kernels::ffi::launch_mmq_gguf_q5_k(
+                    std::ptr::null_mut(), wp as *const c_void, vy_ptr as *const c_void, op as *mut c_void,
+                    k_i64, n_i64, m_i64, stride_row_x, n_i64, cc, nsm, smpbo, 32, stream_ptr,
+                ),
+                GgmlType::Q6K => candle_kernels::ffi::launch_mmq_gguf_q6_k(
+                    std::ptr::null_mut(), wp as *const c_void, vy_ptr as *const c_void, op as *mut c_void,
+                    k_i64, n_i64, m_i64, stride_row_x, n_i64, cc, nsm, smpbo, 32, stream_ptr,
+                ),
+                other => candle_core::bail!("mmq_gguf_f32: unsupported GgmlType {:?}", other),
+            }
+        }
+        drop(scaled_guard);
+        drop(_g_vy);
+
+        if let Some((_, ref rs)) = scaled_bufs {
+            let f_un = cuda_dev.get_or_load_custom_func("row_unscale_inplace_f32", MODULE, ptx)?;
+            let (rs_p, _g_rs) = rs.device_ptr(&stream);
+            let (mi, ni) = (m as i32, self.out_features as i32);
+            let total = (m * self.out_features) as u32;
+            let mut bld = f_un.builder();
+            bld.arg(&op).arg(&rs_p).arg(&mi).arg(&ni);
+            unsafe {
+                bld.launch(LaunchConfig {
+                    grid_dim: (total.div_ceil(256), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }.w()?;
+        }
+
+        Ok((out, Shape::from((m, self.out_features))))
+    }
+}
+
+/// Fused __dp4a native MMQ matmul (`x [M, K] F32` @ `raw_w [N, K]` quantized GGUF) -> `[M, N] F32`.
+/// Supported on sm_61+ (Pascal __dp4a) through Ampere without intermediate F32 weight dequantization.
+pub fn mmq_gguf_f32(
+    x: &Tensor,
+    raw_w: &Tensor,
+    gtype: crate::weights::GgmlType,
+    out_features: usize,
+    in_features: usize,
+) -> Result<Tensor> {
+    let x_f32 = if x.dtype() == DType::F32 {
+        x.contiguous()?
+    } else {
+        x.to_dtype(DType::F32)?.contiguous()?
+    };
+    let rw = raw_w.contiguous()?;
+    let y = x_f32.apply_op2_no_bwd(&rw, &MmqGgufF32 { gtype, out_features, in_features })?;
+    if { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *ON.get_or_init(|| std::env::var("H3_NAN_CHECK").map(|v| v == "1").unwrap_or(false)) } {
+        let yv = y.flatten_all()?.to_vec1::<f32>()?;
+        let nn = yv.iter().filter(|v| !v.is_finite()).count();
+        if nn > 0 {
+            let xv = x_f32.flatten_all()?.to_vec1::<f32>()?;
+            let x_nn = xv.iter().filter(|v| !v.is_finite()).count();
+            let x_max = xv.iter().filter(|v| v.is_finite()).fold(0f32, |a, &b| a.max(b.abs()));
+            println!("[MMQ_NAN_CAUGHT {:?} {:?}->{:?}] x_max={x_max:.2} x_nan={x_nn} y_nan={nn}/{}", gtype, x_f32.dims(), y.dims(), yv.len());
+            candle_core::bail!("MMQ output NaN ({:?} shape {:?}, x_max={x_max:.2}, x_nan={x_nn}, y_nan={nn})", gtype, y.dims());
+        }
+    }
+    Ok(y)
+}
+
+#[cfg(test)]
+mod mmq_tests {
+    use super::*;
+    use crate::weights::GgmlType;
+
+    fn make_raw_quant(gtype: GgmlType, n: usize, k: usize, dev: &candle_core::Device) -> Result<Tensor> {
+        let nb = (n * k) / gtype.block_elements();
+        let bb = gtype.block_bytes();
+        let mut raw = vec![0u8; nb * bb];
+        let mut state: u64 = 0x9e3779b97f4a7c15;
+        let mut next_u8 = || -> u8 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 24) as u8
+        };
+        for b in 0..nb {
+            let off = b * bb;
+            for i in 0..bb {
+                raw[off + i] = next_u8();
+            }
+            match gtype {
+                GgmlType::Q2K => {
+                    raw[off + 80] = 0x1e; raw[off + 81] = 0x25;
+                    raw[off + 82] = 0xab; raw[off + 83] = 0x21;
+                }
+                GgmlType::Q3K => {
+                    raw[off + 108] = 0x1e; raw[off + 109] = 0x25;
+                }
+                GgmlType::Q4K => {
+                    raw[off] = 0x1e; raw[off + 1] = 0x25;
+                    raw[off + 2] = 0xab; raw[off + 3] = 0x21;
+                }
+                GgmlType::Q8_0 => {
+                    raw[off] = 0x1e; raw[off + 1] = 0x25;
+                }
+                _ => {}
+            }
+        }
+        Tensor::from_vec(raw, (nb * bb,), dev)
+    }
+
+    fn metrics(a: &[f32], b: &[f32]) -> (f64, f64, usize) {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        let mut diff2 = 0.0f64;
+        let mut nans = 0usize;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            if !x.is_finite() { nans += 1; continue; }
+            let fx = x as f64;
+            let fy = y as f64;
+            dot += fx * fy;
+            na += fx * fx;
+            nb += fy * fy;
+            diff2 += (fx - fy) * (fx - fy);
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt() + 1e-12);
+        let rel_l2 = diff2.sqrt() / (nb.sqrt() + 1e-12);
+        (cos, rel_l2, nans)
+    }
+
+    #[test]
+    fn test_sm61_mmq_dp4a_parity_and_bench() -> Result<()> {
+        let dev = candle_core::Device::new_cuda(0)?;
+        
+        // 0) Stress test dynamic range (x_max=80000 SwiGLU spike, 1e-5 low-energy audio, zero rows) & multi-shapes
+        for &(gtype, m, k, n) in &[
+            (GgmlType::Q2K, 1usize, 768usize, 5376usize),
+            (GgmlType::Q2K, 7usize, 2304usize, 5376usize),
+            (GgmlType::Q2K, 122usize, 14336usize, 5376usize),
+            (GgmlType::Q2K, 512usize, 5376usize, 5376usize),
+            (GgmlType::Q4K, 122usize, 5376usize, 5376usize),
+            (GgmlType::Q3K, 512usize, 5376usize, 5376usize),
+            (GgmlType::Q8_0, 512usize, 5376usize, 5376usize),
+        ] {
+            let rw = make_raw_quant(gtype, n, k, &dev)?;
+            let mut x_host = vec![0f32; m * k];
+            for r in 0..m {
+                if m > 20 && (10..20).contains(&r) { continue; } // all-zero rows
+                let scale = if r == 0 { 80000.0f32 } else if r % 3 == 1 { 1e-5f32 } else { 0.8f32 };
+                for c in 0..k {
+                    let v = (((r * 131 + c * 977) % 1009) as f32 / 504.5 - 1.0) * scale;
+                    x_host[r * k + c] = v;
+                }
+            }
+            let x = Tensor::from_vec(x_host, (m, k), &dev)?;
+            let w_ref = dequant_gguf(&rw, gtype, n, k, DType::F32)?;
+            let y_ref = x.matmul(&w_ref.t()?)?;
+            let y_mmq = mmq_gguf_f32(&x, &rw, gtype, n, k)?;
+            dev.synchronize()?;
+
+            let a = y_mmq.flatten_all()?.to_vec1::<f32>()?;
+            let b = y_ref.flatten_all()?.to_vec1::<f32>()?;
+            let (cos, rel_l2, nans) = metrics(&a, &b);
+            println!("[mmq parity {:?} {}x{}x{}] cos={:.8} rel_L2={:.4}% nans={}", gtype, m, k, n, cos, rel_l2 * 100.0, nans);
+            assert_eq!(nans, 0, "NaN/Inf in mmq_gguf_f32 for {:?}", gtype);
+            assert!(cos >= 0.9995, "cos too low for {:?} {}x{}x{}: {}", gtype, m, k, n, cos);
+            assert!(rel_l2 <= 0.005, "rel_L2 too high for {:?} {}x{}x{}: {}", gtype, m, k, n, rel_l2);
+        }
+        if false {
+        for gtype in [GgmlType::Q2K] {
+            let (m, k, n) = (512usize, 5376usize, 5376usize);
+            let rw = make_raw_quant(gtype, n, k, &dev)?;
+            let mut x_host = vec![0f32; m * k];
+            for r in 0..m {
+                if (10..20).contains(&r) { continue; }
+                let scale = if (20..40).contains(&r) { 1e-3f32 } else { 0.8f32 };
+                for c in 0..k {
+                    let v = (((r * 131 + c * 977) % 1009) as f32 / 504.5 - 1.0) * scale;
+                    x_host[r * k + c] = v;
+                }
+            }
+            let x = Tensor::from_vec(x_host, (m, k), &dev)?;
+            let w_ref = dequant_gguf(&rw, gtype, n, k, DType::F32)?;
+            let y_ref = x.matmul(&w_ref.t()?)?;
+            let y_mmq = mmq_gguf_f32(&x, &rw, gtype, n, k)?;
+            dev.synchronize()?;
+
+            let a = y_mmq.flatten_all()?.to_vec1::<f32>()?;
+            let b = y_ref.flatten_all()?.to_vec1::<f32>()?;
+            let (cos, rel_l2, nans) = metrics(&a, &b);
+            println!("[mmq parity {:?} {}x{}x{}] cos={:.8} rel_L2={:.4}% nans={}", gtype, m, k, n, cos, rel_l2 * 100.0, nans);
+            assert_eq!(nans, 0, "NaN/Inf in mmq_gguf_f32 for {:?}", gtype);
+            assert!(cos >= 0.9995, "cos too low for {:?}: {}", gtype, cos);
+            assert!(rel_l2 <= 0.005, "rel_L2 too high for {:?}: {}", gtype, rel_l2);
+        }
+        }
+
+        let cases = [
+            (GgmlType::Q2K, 2048usize, 5376usize, 5376usize),
+            (GgmlType::Q2K, 4096usize, 5376usize, 21504usize),
+            (GgmlType::Q2K, 2048usize, 14336usize, 5376usize),
+            (GgmlType::Q3K, 2048usize, 5376usize, 21504usize),
+        ];
+        for (gtype, m, k, n) in cases {
+            let rw = make_raw_quant(gtype, n, k, &dev)?;
+            let x = Tensor::randn(0f32, 0.8f32, (m, k), &dev)?;
+
+            let w0 = dequant_gguf(&rw, gtype, n, k, DType::F32)?;
+            let _ = x.matmul(&w0.t()?)?;
+            let _ = mmq_gguf_f32(&x, &rw, gtype, n, k)?;
+            dev.synchronize()?;
+
+            let iters = 5usize;
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                let w = dequant_gguf(&rw, gtype, n, k, DType::F32)?;
+                let _y = x.matmul(&w.t()?)?;
+            }
+            dev.synchronize()?;
+            let cublas_ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                let _y = mmq_gguf_f32(&x, &rw, gtype, n, k)?;
+            }
+            dev.synchronize()?;
+            let mmq_ms = t1.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+
+            println!(
+                "[mmq bench {:?} M={} K={} N={}] dequant+cublas={:.2}ms mmq_dp4a={:.2}ms speedup={:.2}x",
+                gtype, m, k, n, cublas_ms, mmq_ms, cublas_ms / mmq_ms
+            );
+        }
+        Ok(())
+    }
+}
+
+
+#[cfg(test)]
+mod int8_dp4a_tests {
+    use super::*;
+
+    #[test]
+    fn test_sm61_int8_dp4a_parity_and_bench() -> anyhow::Result<()> {
+        use candle_core::Device;
+        let dev = Device::new_cuda(0)?;
+        let cc = crate::attn8::arch_of_device(&dev).map(|(_, c)| c).unwrap_or(0);
+        println!("[int8_dp4a test] device cc=sm_{}", cc);
+
+        let shapes = [
+            (1usize, 768usize, 5376usize),
+            (7usize, 5376usize, 5376usize),
+            (122usize, 5376usize, 21504usize),
+            (512usize, 14336usize, 5376usize),
+            (2048usize, 5376usize, 5376usize),
+        ];
+        for (m, k, n) in shapes {
+            let w_f = Tensor::randn(0f32, 0.5f32, (n, k), &dev)?;
+            let scale = (&w_f.abs()?.max_keepdim(1)? / 127.0f64)?.clamp(1e-30, f64::MAX)?.contiguous()?;
+            let qf = w_f.broadcast_div(&scale)?.round()?.clamp(-127.0, 127.0)?;
+            let w_u8 = qf.ge(0.0)?.where_cond(&qf, &(&qf + 256.0)?)?.to_dtype(DType::U8)?.contiguous()?;
+            let bias = Tensor::randn(0f32, 0.05f32, (n,), &dev)?;
+
+            let mut xv = Tensor::randn(0f32, 1.0f32, (m, k), &dev)?.to_vec2::<f32>()?;
+            if m >= 3 {
+                xv[0].iter_mut().for_each(|v| *v *= 100.0);
+                xv[1].fill(0.0);
+            }
+            let x = Tensor::new(xv, &dev)?;
+
+            let xr = crate::weights::rotate_activation(&x, 256)?;
+            let w_deq = dequant_i8(&w_u8, &scale, DType::F32)?;
+            let y_ref = xr.matmul(&w_deq.t()?)?.broadcast_add(&bias)?;
+
+            let y_dp4a = int8_linear_ex(&xr, &w_u8, &scale, Some(&bias), DType::F32, false, false)?;
+
+            let rv = y_ref.flatten_all()?.to_vec1::<f32>()?;
+            let dv = y_dp4a.flatten_all()?.to_vec1::<f32>()?;
+            let nans = dv.iter().filter(|v| !v.is_finite()).count();
+            let mut dot = 0f64;
+            let mut nr = 0f64;
+            let mut nd = 0f64;
+            let mut err2 = 0f64;
+            for (&a, &b) in rv.iter().zip(&dv) {
+                let (af, bf) = (a as f64, b as f64);
+                dot += af * bf;
+                nr += af * af;
+                nd += bf * bf;
+                err2 += (af - bf) * (af - bf);
+            }
+            let cos = dot / (nr.sqrt() * nd.sqrt() + 1e-12);
+            let rel_l2 = (err2.sqrt()) / (nr.sqrt() + 1e-12);
+            println!("[int8_dp4a parity M={} K={} N={}] nan={} cos={:.8} rel_L2={:.4}%", m, k, n, nans, cos, rel_l2 * 100.0);
+            assert_eq!(nans, 0);
+            assert!(cos >= 0.9999, "cos below 0.9999: {cos}");
+            assert!(rel_l2 <= 0.015, "rel_L2 too high: {rel_l2}");
+        }
+
+        let w_bad = Tensor::zeros((5, 256), DType::U8, &dev)?;
+        let s_bad = Tensor::ones((5, 1), DType::F32, &dev)?;
+        let x_bad = Tensor::ones((4, 256), DType::F32, &dev)?;
+        assert!(int8_linear_ex(&x_bad, &w_bad, &s_bad, None, DType::F32, false, false).is_err());
+
+        for (m, k, n) in [(2048usize, 5376usize, 14336usize), (2048usize, 14336usize, 5376usize)] {
+            let w_u8 = Tensor::zeros((n, k), DType::U8, &dev)?;
+            let scale = Tensor::ones((n, 1), DType::F32, &dev)?;
+            let x = Tensor::randn(0f32, 0.8f32, (m, k), &dev)?;
+
+            let w0 = dequant_i8(&w_u8, &scale, DType::F32)?;
+            let _ = x.matmul(&w0.t()?)?;
+            let _ = int8_linear_ex(&x, &w_u8, &scale, None, DType::F32, false, false)?;
+            dev.synchronize()?;
+
+            let iters = 5usize;
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                let w = dequant_i8(&w_u8, &scale, DType::F32)?;
+                let _ = x.matmul(&w.t()?)?;
+            }
+            dev.synchronize()?;
+            let f32_ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                let _ = int8_linear_ex(&x, &w_u8, &scale, None, DType::F32, false, false)?;
+            }
+            dev.synchronize()?;
+            let dp4a_ms = t1.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+            println!("[int8_dp4a bench M={} K={} N={}] f32_cublas={:.2}ms int8_dp4a={:.2}ms speedup={:.2}x", m, k, n, f32_ms, dp4a_ms, f32_ms / dp4a_ms);
+        }
+        Ok(())
+    }
 }

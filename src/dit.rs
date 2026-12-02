@@ -666,7 +666,7 @@ impl Dit {
             arch_label,
             dtype,
             cfg!(feature = "flash-attn"),
-            crate::weights::mmq_enabled() && is_ampere
+            (crate::weights::mmq_enabled() && (is_ampere || dtype == DType::F32))
         );
         log::info(&format!(
             "DiT: {} blocks, hidden {}, {} heads x {}, adaln {}",
@@ -696,8 +696,7 @@ impl Dit {
         #[cfg(feature = "cuda")]
         crate::kernels::keep_pool_memory(dev);
         #[cfg(feature = "cuda")]
-        let is_w4a4_preswizzled = f.metadata.get("h3.quant.format").map(|s| s == "ampere_w4a4_group256_preswizzled").unwrap_or(false)
-            || f.has("blocks.0.attn.qkv_proj.weight_scale");
+        let is_w4a4_preswizzled = is_w4a4_preswizzled_file(&f);
         let streaming = if dev.is_cuda() && tiers.vram < cfg.layers && is_w4a4_preswizzled && std::env::var("H3_STREAMING").map(|v| v != "0").unwrap_or(true) {
             let max_slot_bytes = (block_bytes + 4096).next_multiple_of(4096);
             log::info(&format!(
@@ -1071,6 +1070,21 @@ impl Dit {
             return Ok(crate::attn8::attention_qkv(&q, &k, qkv, 2 * inner)?.reshape((s, inner))?);
         }
         let v = qkv.narrow(1, 2 * inner, inner)?.contiguous()?.reshape((s, h, d))?;
+        let o = ops::attention(&q.unsqueeze(0)?, &k.unsqueeze(0)?, &v.unsqueeze(0)?, false)?;
+        Ok(o.reshape((s, inner))?)
+    }
+
+    fn attend_owned(&self, qkv: Tensor, norms: Option<(&Tensor, &Tensor)>, rope: Option<&Tensor>, rot: usize, h: usize, d: usize) -> Result<Tensor> {
+        let s = qkv.dim(0)?;
+        let inner = h * d;
+        let (qn, kn) = match norms {
+            Some((q, k)) => (Some((Some(q), self.cfg.eps)), Some((Some(k), self.cfg.eps))),
+            None => (None, None),
+        };
+        let q = kernels::qk_norm_rope(&qkv, 0, h, d, qn, rope, rot, self.dtype)?;
+        let k = kernels::qk_norm_rope(&qkv, inner, h, d, kn, rope, rot, self.dtype)?;
+        let v = qkv.narrow(1, 2 * inner, inner)?.contiguous()?.reshape((s, h, d))?;
+        drop(qkv);
         let o = ops::attention(&q.unsqueeze(0)?, &k.unsqueeze(0)?, &v.unsqueeze(0)?, false)?;
         Ok(o.reshape((s, inner))?)
     }
@@ -1638,8 +1652,7 @@ impl Dit {
                     _ => qkv.forward(&n1),
                 })?;
                 drop(n1);
-                let att = prof::time("attention", dev, || self.attend(&qkv_t, Some((&b.q_norm, &b.k_norm)), Some(cx.rope), rot, h, d))?;
-                drop(qkv_t);
+                let att = prof::time("attention", dev, || self.attend_owned(qkv_t, Some((&b.q_norm, &b.k_norm)), Some(cx.rope), rot, h, d))?;
                 AttResult::Gpu(att)
             }
             QkvProj::Factorized { q, k, v } => {
@@ -2410,6 +2423,13 @@ impl Dit {
                     _ => None,
                 };
                 x = self.run_block(b, raws, x, &cx)?;
+                if { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *ON.get_or_init(|| std::env::var("H3_NAN_CHECK").map(|v| v == "1").unwrap_or(false)) } {
+                    let xv = x.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+                    let nn = xv.iter().filter(|v| !v.is_finite()).count();
+                    let rms = (xv.iter().map(|&v| (v as f64)*(v as f64)).sum::<f64>() / xv.len().max(1) as f64).sqrt();
+                    println!("[NAN_CHECK_BLK resident bi={bi}] rms={rms:.5} non_finite={nn}/{}", xv.len());
+                    if nn > 0 { anyhow::bail!("NaN in resident block {bi}"); }
+                }
 
                 if let (Some((model, rc)), Some(ci)) = (ctrl, ctrl.and_then(|(m, _)| m.injection.iter().position(|&l| l == bi))) {
                     if ci == 0 {
@@ -2439,6 +2459,13 @@ impl Dit {
                 let raw_weights = raws.as_ref().map(|(_, r)| r.clone());
                 println!("[dit] starting block bi={}, free VRAM={:.2} GB", bi, crate::config::vram_info().unwrap_or((0,0)).0 as f64 / 1e9);
                 x = self.run_block(b, raw_weights, x, &cx)?;
+                if { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *ON.get_or_init(|| std::env::var("H3_NAN_CHECK").map(|v| v == "1").unwrap_or(false)) } {
+                    let xv = x.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+                    let nn = xv.iter().filter(|v| !v.is_finite()).count();
+                    let rms = (xv.iter().map(|&v| (v as f64)*(v as f64)).sum::<f64>() / xv.len().max(1) as f64).sqrt();
+                    println!("[NAN_CHECK_BLK stream bi={bi}] rms={rms:.5} non_finite={nn}/{}", xv.len());
+                    if nn > 0 { anyhow::bail!("NaN in streamed block {bi}"); }
+                }
 
                 if let Some((off_idx, _)) = raws {
                     engine.release_compute_slot_and_prefetch(off_idx, step_id)?;
@@ -2471,6 +2498,15 @@ impl Dit {
                 crate::progress::check()?;
                 let raws = next.take();
                 x = self.run_block(b, raws, x, &cx)?;
+                if { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *ON.get_or_init(|| std::env::var("H3_NAN_CHECK").map(|v| v == "1").unwrap_or(false)) } {
+                    let xv = x.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+                    let nn = xv.iter().filter(|v| !v.is_finite()).count();
+                    let max_a = xv.iter().filter(|v| v.is_finite()).fold(0f32, |a, &b| a.max(b.abs()));
+                    if nn > 0 || bi % 10 == 0 || bi == 49 {
+                        println!("[NAN_CHECK_BLK seq bi={bi}] max_abs={max_a:.2} non_finite={nn}/{}", xv.len());
+                    }
+                    if nn > 0 { anyhow::bail!("NaN in seq block {bi}"); }
+                }
                 if let (Some((model, rc)), Some(ci)) = (ctrl, ctrl.and_then(|(m, _)| m.injection.iter().position(|&l| l == bi))) {
                     if ci == 0 {
                         cstream = Some(model.init_stream(pristine.as_ref().unwrap(), &rc.rows, layout)?);
@@ -2621,6 +2657,17 @@ pub mod log {
 }
 
 
+/// Detect packed Ampere W4A4 pre-swizzled checkpoints strictly, rejecting INT8 ConvRot checkpoints
+/// that also carry `weight_scale` tensors.
+pub fn is_w4a4_preswizzled_file(f: &crate::weights::SafeFile) -> bool {
+    if let Some(fmt) = f.metadata.get("h3.quant.format") {
+        return fmt == "ampere_w4a4_group256_preswizzled";
+    }
+    f.info("blocks.0.attn.qkv_proj.weight")
+        .map(|info| info.dtype == "I32" && info.shape.len() == 4)
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2659,5 +2706,43 @@ mod tests {
         let diff = (recovered - x0)?.abs()?.max(0)?.to_scalar::<f32>()?;
         assert!(diff < 1e-6, "Single step linear flow reconstruction must be exact: diff={}", diff);
         Ok(())
+    }
+
+    fn write_min_st(path: &std::path::Path, meta_json: &str, tensors_json: &str) {
+        use std::io::Write;
+        let hdr = format!("{{\"__metadata__\":{meta_json},{tensors_json}}}");
+        let pad = (8 - (hdr.len() % 8)) % 8;
+        let mut padded = hdr.into_bytes();
+        padded.extend(std::iter::repeat(b' ').take(pad));
+        let mut f = std::fs::File::create(path).unwrap();
+        f.write_all(&(padded.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&padded).unwrap();
+        f.write_all(&vec![0u8; 64]).unwrap();
+    }
+
+    #[test]
+    fn test_is_w4a4_preswizzled_file_rejects_int8_convrot() {
+        let p = std::env::temp_dir().join("h3_test_int8_convrot_hdr.safetensors");
+        write_min_st(
+            &p,
+            "{\"format\":\"pt\"}",
+            "\"blocks.0.attn.qkv_proj.weight\":{\"dtype\":\"I8\",\"shape\":[16,4],\"data_offsets\":[0,64]},\"blocks.0.attn.qkv_proj.weight_scale\":{\"dtype\":\"F32\",\"shape\":[16,1],\"data_offsets\":[0,64]}",
+        );
+        let sf = crate::weights::SafeFile::open(&p).unwrap();
+        assert!(!super::is_w4a4_preswizzled_file(&sf));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn test_is_w4a4_preswizzled_file_accepts_w4a4() {
+        let p = std::env::temp_dir().join("h3_test_w4a4_hdr.safetensors");
+        write_min_st(
+            &p,
+            "{\"format\":\"pt\"}",
+            "\"blocks.0.attn.qkv_proj.weight\":{\"dtype\":\"I32\",\"shape\":[1,1,4,4],\"data_offsets\":[0,64]},\"blocks.0.attn.qkv_proj.weight_scale\":{\"dtype\":\"F16\",\"shape\":[16,1],\"data_offsets\":[0,32]}",
+        );
+        let sf = crate::weights::SafeFile::open(&p).unwrap();
+        assert!(super::is_w4a4_preswizzled_file(&sf));
+        let _ = std::fs::remove_file(&p);
     }
 }

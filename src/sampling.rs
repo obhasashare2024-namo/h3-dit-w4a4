@@ -137,6 +137,22 @@ pub fn sample_denoised(
             xv = ((&xv * e)? + ((&dv * (h * b1))? + (odv * (h * b2))?)?)?;
             xa = ((&xa * e)? + ((&da * (h * b1))? + (oda * (h * b2))?)?)?;
         }
+        if { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *ON.get_or_init(|| std::env::var("H3_NAN_CHECK").map(|v| v == "1").unwrap_or(false)) } {
+            let stats = |name: &str, t: &Tensor| -> Result<usize> {
+                let v = t.to_dtype(candle_core::DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+                let nans = v.iter().filter(|x| !x.is_finite()).count();
+                let rms = (v.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / v.len().max(1) as f64).sqrt();
+                println!("[NAN_CHECK step={i} s={s:.5} -> {s_next:.5}] {name}: rms={rms:.5} non_finite={nans}/{}", v.len());
+                Ok(nans)
+            };
+            let n1 = stats("ov", &ov)?;
+            let n2 = stats("oa", &oa)?;
+            let n3 = stats("xv", &xv)?;
+            let n4 = stats("xa", &xa)?;
+            if n1 + n2 + n3 + n4 > 0 {
+                anyhow::bail!("H3_NAN_CHECK aborted at step {i} (s={s:.5})");
+            }
+        }
         old = Some((dv.clone(), da.clone()));
         last = Some((dv, da));
         old_sigma_down = Some(s_next);

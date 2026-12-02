@@ -409,33 +409,84 @@ fn attention_2d_online_lse(
         return Ok((out, lse));
     }
 
-    let qt = q.transpose(1, 2)?.contiguous()?.to_dtype(DType::F32)?; // [B, H, Sq, D]
+    let bq_env = std::env::var("H3_ATTN_BQ").ok().and_then(|v| v.parse::<usize>().ok());
+    let bk_env = std::env::var("H3_ATTN_BK").ok().and_then(|v| v.parse::<usize>().ok());
+    let bq = bq_env.unwrap_or_else(|| if dev.is_cuda() { 512usize } else { 256usize }).min(sq);
+    let bk = bk_env.unwrap_or(1024usize).min(1024usize).min(sk);
+    let causal_shift = full_sk as isize - full_sq as isize;
+
+    let want_fused_softmax = match std::env::var("H3_FUSED_SOFTMAX") {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+        Err(_) => true,
+    };
+    static LOG_PATH_ONCE: std::sync::Once = std::sync::Once::new();
+    static FUSED_SOFTMAX_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if dev.is_cuda() {
+        LOG_PATH_ONCE.call_once(|| {
+            println!("[ops] F32 CUDA online_softmax_update_f32 enabled={} (override via H3_FUSED_SOFTMAX=0|false|off)", want_fused_softmax);
+        });
+    }
+
+    // Pre-slice Q chunks once so we drop full qt immediately and never re-copy Q/K/V inside nested loops.
+    struct QState {
+        q0: usize,
+        nq: usize,
+        qc: Tensor,
+        m: Tensor,
+        l: Tensor,
+        acc: Tensor,
+        floor: Tensor,
+    }
+    let mut q_states = {
+        let qt = q.transpose(1, 2)?.contiguous()?.to_dtype(DType::F32)?; // [B, H, Sq, D]
+        let mut qs = Vec::with_capacity(sq.div_ceil(bq));
+        for q0 in (0..sq).step_by(bq) {
+            let nq = bq.min(sq - q0);
+            let qc = qt.narrow(2, q0, nq)?.contiguous()?;
+            qs.push(QState {
+                q0,
+                nq,
+                qc,
+                m: Tensor::full(f32::NEG_INFINITY, (b, h, nq, 1), dev)?,
+                l: Tensor::zeros((b, h, nq, 1), DType::F32, dev)?,
+                acc: Tensor::zeros((b, h, nq, d), DType::F32, dev)?,
+                floor: Tensor::full(-1e30f32, (b, h, nq, 1), dev)?,
+            });
+        }
+        qs
+    }; // qt dropped here
+
     let kt = expand_kv_f32(k, rep)?; // [B, H, Sk, D]
     let vt = expand_kv_f32(v, rep)?; // [B, H, Sk, D]
 
-    let bq = 256usize.min(sq);
-    let bk = 1024usize.min(sk);
-    let causal_shift = full_sk as isize - full_sq as isize;
+    for k0 in (0..sk).step_by(bk) {
+        let nk = bk.min(sk - k0);
+        let k_g_lo = k_global_offset + k0;
+        let k_g_hi = k_g_lo + nk - 1;
 
-    let mut out_chunks = Vec::with_capacity(sq.div_ceil(bq));
-    let mut lse_chunks = Vec::with_capacity(sq.div_ceil(bq));
+        let any_q_visible = q_states.iter().any(|qs| {
+            let q_g_lo = q_global_offset + qs.q0;
+            let q_g_hi = q_g_lo + qs.nq - 1;
+            if causal && (k_g_lo as isize) > (q_g_hi as isize) + causal_shift {
+                return false;
+            }
+            if let Some(w) = window {
+                if k_g_hi + w < q_g_lo || k_g_lo > q_g_hi + w {
+                    return false;
+                }
+            }
+            true
+        });
+        if !any_q_visible {
+            continue;
+        }
 
-    for q0 in (0..sq).step_by(bq) {
-        let nq = bq.min(sq - q0);
-        let qc = qt.narrow(2, q0, nq)?.contiguous()?; // [B, H, nq, D]
-        let mut m = Tensor::full(f32::NEG_INFINITY, (b, h, nq, 1), dev)?;
-        let mut l = Tensor::zeros((b, h, nq, 1), DType::F32, dev)?;
-        let mut acc = Tensor::zeros((b, h, nq, d), DType::F32, dev)?;
-        let floor = Tensor::full(-1e30f32, (b, h, nq, 1), dev)?;
+        let kct = kt.narrow(2, k0, nk)?.t()?.contiguous()?; // [B, H, D, nk] pre-transposed once
+        let vc = vt.narrow(2, k0, nk)?.contiguous()?;       // [B, H, nk, D] copied once
 
-        let q_g_lo = q_global_offset + q0;
-        let q_g_hi = q_g_lo + nq - 1;
-
-        for k0 in (0..sk).step_by(bk) {
-            let nk = bk.min(sk - k0);
-            let k_g_lo = k_global_offset + k0;
-            let k_g_hi = k_g_lo + nk - 1;
-
+        for qs in &mut q_states {
+            let q_g_lo = q_global_offset + qs.q0;
+            let q_g_hi = q_g_lo + qs.nq - 1;
             if causal && (k_g_lo as isize) > (q_g_hi as isize) + causal_shift {
                 continue;
             }
@@ -445,27 +496,14 @@ fn attention_2d_online_lse(
                 }
             }
 
-            let kc = kt.narrow(2, k0, nk)?.contiguous()?;
-            let vc = vt.narrow(2, k0, nk)?.contiguous()?;
-            let want_fused_softmax = match std::env::var("H3_FUSED_SOFTMAX") {
-                Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
-                Err(_) => true,
-            };
-            static LOG_PATH_ONCE: std::sync::Once = std::sync::Once::new();
-            static FUSED_SOFTMAX_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if dev.is_cuda() {
-                LOG_PATH_ONCE.call_once(|| {
-                    println!("[ops] F32 CUDA online_softmax_update_f32 enabled={} (override via H3_FUSED_SOFTMAX=0|false|off)", want_fused_softmax);
-                });
-            }
             let mut fused_ok = false;
             if dev.is_cuda() && want_fused_softmax && nk <= 1024 && !FUSED_SOFTMAX_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
-                let s_tile = qc.matmul(&kc.t()?)?; // [B, H, nq, nk]
+                let s_tile = qs.qc.matmul(&kct)?; // [B, H, nq, nk]
                 match crate::kernels::online_softmax_update_f32(
-                    &s_tile, &m, &l, &acc, scale, q_g_lo, k_g_lo, causal, causal_shift, window,
+                    &s_tile, &qs.m, &qs.l, &qs.acc, scale, q_g_lo, k_g_lo, causal, causal_shift, window,
                 ) {
                     Ok(()) => {
-                        acc = (acc + s_tile.matmul(&vc)?)?;
+                        crate::kernels::sgemm_strided_batched_add_f32(&s_tile, &vc, &qs.acc)?;
                         fused_ok = true;
                     }
                     Err(e) => {
@@ -475,10 +513,9 @@ fn attention_2d_online_lse(
                     }
                 }
             }
-            if fused_ok {
-                // done in fused online softmax path
-            } else {
-                let mut s_tile = (qc.matmul(&kc.t()?)? * scale as f64)?; // [B, H, nq, nk]
+            if !fused_ok {
+                let mut s_tile = (qs.qc.matmul(&kct)? * scale as f64)?; // [B, H, nq, nk]
+                let nq = qs.nq;
 
                 let need_causal_mask = causal && (k_g_hi as isize) > (q_g_lo as isize) + causal_shift;
                 let need_win_mask = window.is_some_and(|w| k_g_lo + w < q_g_hi || k_g_hi > q_g_lo + w);
@@ -510,22 +547,26 @@ fn attention_2d_online_lse(
                     }
                 }
 
-                let row_max = s_tile.max_keepdim(D::Minus1)?; // [B, H, nq, 1]
-                let m_new = m.maximum(&row_max)?;
-                let m_eff = m_new.maximum(&floor)?;
+                let row_max = s_tile.max_keepdim(D::Minus1)?;
+                let m_new = qs.m.maximum(&row_max)?;
+                let m_eff = m_new.maximum(&qs.floor)?;
 
                 let p = s_tile.broadcast_sub(&m_eff)?.exp()?;
-                let alpha = m.broadcast_sub(&m_eff)?.exp()?;
-                l = (l.broadcast_mul(&alpha)? + p.sum_keepdim(D::Minus1)?)?;
-                acc = (acc.broadcast_mul(&alpha)? + p.matmul(&vc)?)?;
-                m = m_new;
+                let alpha = qs.m.broadcast_sub(&m_eff)?.exp()?;
+                qs.l = (qs.l.broadcast_mul(&alpha)? + p.sum_keepdim(D::Minus1)?)?;
+                qs.acc = (qs.acc.broadcast_mul(&alpha)? + p.matmul(&vc)?)?;
+                qs.m = m_new;
             }
         }
+    }
 
-        let eps = Tensor::full(1e-38f32, (b, h, nq, 1), dev)?;
-        let l_safe = l.maximum(&eps)?;
-        let out_q = acc.broadcast_div(&l_safe)?;
-        let lse_q = (m + l_safe.log()?)?;
+    let mut out_chunks = Vec::with_capacity(q_states.len());
+    let mut lse_chunks = Vec::with_capacity(q_states.len());
+    for qs in q_states {
+        let eps = Tensor::full(1e-38f32, (b, h, qs.nq, 1), dev)?;
+        let l_safe = qs.l.maximum(&eps)?;
+        let out_q = qs.acc.broadcast_div(&l_safe)?;
+        let lse_q = (qs.m + l_safe.log()?)?;
         out_chunks.push(out_q);
         lse_chunks.push(lse_q);
     }
@@ -870,6 +911,7 @@ mod tests {
         let dt_fs = t1.elapsed().as_secs_f64() / 3.0;
         std::env::remove_var("H3_FUSED_SOFTMAX");
         println!("[bench 1x8439x7x128] baseline_2d={dt_base:.4}s fused_softmax={dt_fs:.4}s speedup={:.2}x", dt_base / dt_fs);
+
         Ok(())
     }
 }

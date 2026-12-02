@@ -1364,10 +1364,16 @@ pub fn swiglu_interleaved(x: &Tensor) -> Result<Tensor> {
     Ok((candle_nn::ops::silu(&g)? * u)?.reshape(od)?)
 }
 
-/// int8 weights run on int8 tensor cores (cuBLASLt) unless `H3_INT8=0`.
+/// int8 weights run on int8 tensor cores (`cc >= 80`) or cuBLAS `__dp4a` (`cc 61..79`) unless `H3_INT8=0`.
 pub fn int8_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("H3_INT8").map(|v| v != "0").unwrap_or(true))
+}
+
+/// Strict `H3_INT8=1` check: when set on `< sm_80`, fail loudly rather than falling back to F32 dequant.
+pub fn int8_strict() -> bool {
+    static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STRICT.get_or_init(|| std::env::var("H3_INT8").map(|v| v == "1").unwrap_or(false))
 }
 
 pub fn mmq_enabled() -> bool {
@@ -1391,23 +1397,45 @@ impl QLinear {
         if matches!(self.fmt, QFormat::Int8 { .. }) && dev.is_metal() && self.in_features % 64 == 0 {
             return Ok(Prepared::Mlx(crate::apple::Int8Weight::new(&raw.w, &self.scale.as_ref().unwrap().get(dev)?)?));
         }
-        let is_ampere = crate::attn8::arch_of_device(dev).map(|(_, cc)| cc >= 80).unwrap_or(false);
+        let arch_cc = crate::attn8::arch_of_device(dev).map(|(_, cc)| cc).unwrap_or(0);
+        let is_ampere = arch_cc >= 80;
+        let is_dp4a_int8 = (61..80).contains(&arch_cc)
+            && dtype == DType::F32
+            && self.in_features % 4 == 0
+            && self.out_features % 4 == 0;
         if !is_ampere && dev.is_cuda() {
             if matches!(self.fmt, QFormat::AmpereW4A4Preswizzled { .. } | QFormat::AmpereW4A8Preswizzled { .. }) {
-                anyhow::bail!("Ampere pre-swizzled model requires sm_80+ GPU; use GGUF (Q2_K/Q3_K_M) on sm_61");
+                anyhow::bail!("Ampere pre-swizzled model requires sm_80+ GPU; use GGUF (Q2_K/Q3_K_M) or int8_convrot on sm_61");
             }
-            if mmq_enabled() {
+            if mmq_enabled() && dtype != DType::F32 {
                 static WARNED_MMQ: std::sync::OnceLock<()> = std::sync::OnceLock::new();
                 WARNED_MMQ.get_or_init(|| {
-                    eprintln!("[weights] WARN: H3_MMQ=1 ignored on cc < 80; falling back to dequant_raw({dtype:?}) + cuBLAS SGEMM");
+                    eprintln!("[weights] WARN: H3_MMQ=1 ignored on cc < 80 for {dtype:?} (requires F32); falling back to dequant_raw");
                 });
+            }
+            if matches!(self.fmt, QFormat::Int8 { .. }) && int8_strict() && !is_dp4a_int8 {
+                anyhow::bail!(
+                    "H3_INT8=1 on cc={arch_cc} requires F32 dtype and K%4==0, N%4==0 (got dtype={dtype:?}, K={}, N={})",
+                    self.in_features, self.out_features
+                );
             }
         }
         Ok(match &self.fmt {
             QFormat::AmpereW4A4Preswizzled { .. } if dev.is_cuda() && is_ampere => Prepared::W4A4(raw),
             QFormat::AmpereW4A8Preswizzled { .. } if dev.is_cuda() && is_ampere => Prepared::Int8(raw),
-            QFormat::Int8 { .. } if int8_enabled() && dev.is_cuda() && is_ampere => Prepared::Int8(raw),
+            QFormat::Int8 { .. } if int8_enabled() && dev.is_cuda() && (is_ampere || is_dp4a_int8) => {
+                if !is_ampere {
+                    static LOG_DP4A: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                    LOG_DP4A.get_or_init(|| {
+                        eprintln!("[weights] sm_{arch_cc} int8 backend: cublasGemmEx __dp4a (CUDA_R_8I -> CUDA_R_32I, F32 epilogue) active (override H3_INT8=0)");
+                    });
+                }
+                Prepared::Int8(raw)
+            }
             QFormat::GgufQuant { gtype: GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::IQ4XS } if mmq_enabled() && dev.is_cuda() && is_ampere && dtype == DType::BF16 => {
+                Prepared::Mmq(raw)
+            }
+            QFormat::GgufQuant { gtype: gtype @ (GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Q4_0) } if mmq_enabled() && dev.is_cuda() && dtype == DType::F32 && self.in_features % gtype.block_elements() == 0 => {
                 Prepared::Mmq(raw)
             }
             QFormat::AsymW4A8 { codebook, .. } if int8_enabled() && dev.is_cuda() && is_ampere => {
@@ -1504,7 +1532,14 @@ impl QLinear {
         let rows = x.elem_count() / k;
         let x2 = x.reshape((rows, k))?;
 
-        let chunk = if chunk == 0 { 1024 } else { chunk.min(1024) };
+        let is_f32 = x.dtype() == DType::F32;
+        let chunk = if is_f32 {
+            if chunk == 0 { 4096 } else { chunk }
+        } else if chunk == 0 {
+            1024
+        } else {
+            chunk.min(1024)
+        };
         let dev = x.device();
         let _is_q5k = matches!(self.fmt, QFormat::GgufQuant { gtype: GgmlType::Q5K });
 
@@ -1513,7 +1548,15 @@ impl QLinear {
         while start < rows {
             let n = chunk.min(rows - start);
             let xc = x2.narrow(0, start, n)?;
-            let mut yc = match self.fmt {
+            let mut yc = if is_f32 {
+                match self.fmt {
+                    QFormat::GgufQuant { gtype } => crate::dit::prof::time("  mmq_dp4a gemm", dev, || {
+                        kernels::mmq_gguf_f32(&xc, &raw.w, gtype, self.out_features, self.in_features)
+                    })?,
+                    _ => unreachable!("apply_mmq only used for GgufQuant"),
+                }
+            } else {
+                match self.fmt {
                 QFormat::GgufQuant { gtype: GgmlType::Q5K } => {
                     crate::dit::prof::time("  mmq_q5k gemm", dev, || {
                         kernels::mmq_q5_k(&xc, &raw.w, self.out_features, self.in_features)
@@ -1553,6 +1596,7 @@ impl QLinear {
                     crate::dit::prof::time("  mmq_q3k gemm", dev, || {
                         kernels::mmq_q3_k(&xc, &raw.w, self.out_features, self.in_features)
                     })?
+                }
                 }
             };
             for l in &self.loras {
