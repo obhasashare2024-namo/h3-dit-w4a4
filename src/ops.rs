@@ -409,14 +409,6 @@ fn attention_2d_online_lse(
         return Ok((out, lse));
     }
 
-    if dev.is_cuda() && d == 128 && q.dtype() == DType::F32 && k.dtype() == DType::F32 && v.dtype() == DType::F32 {
-        let use_fused = std::env::var("H3_FUSED_ATTN").map(|v| v == "1" || v == "true").unwrap_or(false);
-        if use_fused {
-            let causal_shift = full_sk as isize - full_sq as isize;
-            return Ok(crate::kernels::flash_attn_f32_d128(q, k, v, scale, causal, causal_shift, window, q_global_offset, k_global_offset)?);
-        }
-    }
-
     let qt = q.transpose(1, 2)?.contiguous()?.to_dtype(DType::F32)?; // [B, H, Sq, D]
     let kt = expand_kv_f32(k, rep)?; // [B, H, Sk, D]
     let vt = expand_kv_f32(v, rep)?; // [B, H, Sk, D]
@@ -455,12 +447,36 @@ fn attention_2d_online_lse(
 
             let kc = kt.narrow(2, k0, nk)?.contiguous()?;
             let vc = vt.narrow(2, k0, nk)?.contiguous()?;
-            if dev.is_cuda() && std::env::var("H3_FUSED_SOFTMAX").map(|v| v != "0").unwrap_or(false) && nk <= 1024 {
+            let want_fused_softmax = match std::env::var("H3_FUSED_SOFTMAX") {
+                Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+                Err(_) => true,
+            };
+            static LOG_PATH_ONCE: std::sync::Once = std::sync::Once::new();
+            static FUSED_SOFTMAX_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if dev.is_cuda() {
+                LOG_PATH_ONCE.call_once(|| {
+                    println!("[ops] F32 CUDA online_softmax_update_f32 enabled={} (override via H3_FUSED_SOFTMAX=0|false|off)", want_fused_softmax);
+                });
+            }
+            let mut fused_ok = false;
+            if dev.is_cuda() && want_fused_softmax && nk <= 1024 && !FUSED_SOFTMAX_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
                 let s_tile = qc.matmul(&kc.t()?)?; // [B, H, nq, nk]
-                crate::kernels::online_softmax_update_f32(
+                match crate::kernels::online_softmax_update_f32(
                     &s_tile, &m, &l, &acc, scale, q_g_lo, k_g_lo, causal, causal_shift, window,
-                )?;
-                acc = (acc + s_tile.matmul(&vc)?)?;
+                ) {
+                    Ok(()) => {
+                        acc = (acc + s_tile.matmul(&vc)?)?;
+                        fused_ok = true;
+                    }
+                    Err(e) => {
+                        if !FUSED_SOFTMAX_FAILED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            eprintln!("[WARN] online_softmax_update_f32 failed ({e}); auto-falling back to baseline 2D path");
+                        }
+                    }
+                }
+            }
+            if fused_ok {
+                // done in fused online softmax path
             } else {
                 let mut s_tile = (qc.matmul(&kc.t()?)? * scale as f64)?; // [B, H, nq, nk]
 
@@ -791,81 +807,20 @@ mod tests {
 
     #[cfg(feature = "cuda")]
     #[test]
-    fn test_k1_k3_fused_f32_d128_cuda() -> Result<()> {
-        let Ok(dev) = Device::new_cuda(0) else { return Ok(()); };
-        let cdev = match &dev { Device::Cuda(c) => c, _ => unreachable!() };
-        let (regs, local_bytes) = crate::kernels::flash_attn_f32_d128_stats(cdev)?;
-        println!("[test_k1_k3] flash_attn_f32_d128 regs={regs} local_bytes={local_bytes}");
-        assert_eq!(local_bytes, 0, "RC001 K1 FAIL: local memory spill detected ({local_bytes} bytes)");
-
-        let scale = 1.0 / (128.0f32).sqrt();
-        // K2 matrix: small, misaligned, causal +/-/0 shift, window 0/1/80, window+causal, GQA rep=1/2/4, B=2, offsets
-        let cases: &[(usize, usize, usize, usize, usize, bool, Option<usize>, usize, usize, usize, usize)] = &[
-            (1, 1, 1, 4, 4, false, None, 0, 0, 1, 1),
-            (1, 17, 29, 4, 2, false, None, 0, 0, 17, 29),
-            (2, 67, 135, 4, 1, false, None, 0, 0, 67, 135),
-            (1, 99, 99, 4, 2, true, None, 0, 0, 99, 99),
-            (1, 70, 120, 4, 2, true, None, 0, 0, 70, 120),
-            (1, 130, 70, 4, 2, true, None, 0, 0, 130, 70),
-            (1, 75, 75, 4, 4, false, Some(0), 10, 10, 100, 100),
-            (1, 75, 75, 4, 4, false, Some(1), 10, 10, 100, 100),
-            (1, 80, 90, 4, 2, true, Some(12), 20, 15, 120, 130),
-            (1, 64, 64, 2, 2, false, Some(32), 200, 0, 300, 300),
-        ];
-        for &(b, sq, sk, hq, hkv, causal, window, qg, kg, fsq, fsk) in cases {
-            let q = Tensor::randn(0.0f32, 1.0, (b, sq, hq, 128), &dev)?;
-            let k = Tensor::randn(0.0f32, 1.0, (b, sk, hkv, 128), &dev)?;
-            let v = Tensor::randn(0.0f32, 1.0, (b, sk, hkv, 128), &dev)?;
-            let causal_shift = fsk as isize - fsq as isize;
-            let (out_fused, lse_fused) = crate::kernels::flash_attn_f32_d128(&q, &k, &v, scale, causal, causal_shift, window, qg, kg)?;
-            // Compare against Candle 2D path (when offsets are 0 / via attention_2d_online_lse directly with env unset)
-            std::env::remove_var("H3_FUSED_ATTN");
-            let (out_ref2d, lse_ref2d) = attention_2d_online_lse(&q, &k, &v, scale, causal, window, qg, kg, fsq, fsk)?;
-            let (err2d, cos2d) = err_stats(&out_fused, &out_ref2d)?;
-            assert!(err2d < 1e-4 && cos2d > 0.999999, "K5 mismatch vs 2D (sq={sq}, sk={sk}, causal={causal}, win={window:?}): err={err2d} cos={cos2d}");
-            let lf = lse_fused.flatten_all()?.to_vec1::<f32>()?;
-            let lr = lse_ref2d.flatten_all()?.to_vec1::<f32>()?;
-            for (x, y) in lf.iter().zip(lr.iter()) {
-                if x.is_infinite() || y.is_infinite() {
-                    assert_eq!(*x, *y, "LSE inf mismatch: fused={x} ref={y}");
-                } else {
-                    assert!((x - y).abs() < 1e-4, "LSE mismatch: fused={x} ref={y}");
-                }
-            }
-            if qg == 0 && kg == 0 && window.is_none() {
-                let ref_f64 = naive_attention_f64(&q, &k, &v, scale, causal, None)?;
-                let (err64, cos64) = err_stats(&out_fused, &ref_f64)?;
-                assert!(err64 < 1e-4 && cos64 > 0.999999, "K2 f64 mismatch (sq={sq}, sk={sk}): err={err64} cos={cos64}");
-            }
-            // K3 determinism: bitwise identical repeat
-            let (out_fused2, _) = crate::kernels::flash_attn_f32_d128(&q, &k, &v, scale, causal, causal_shift, window, qg, kg)?;
-            assert_eq!(out_fused.flatten_all()?.to_vec1::<f32>()?, out_fused2.flatten_all()?.to_vec1::<f32>()?, "K3 non-deterministic");
-        }
-        // Test DEF-107 under H3_FUSED_ATTN=1 against f64 ref (including Pass 2 empty row!)
-        std::env::set_var("H3_FUSED_ATTN", "1");
-        for &(sq, sk, pg, win, causal) in &[(100usize, 100usize, 128usize, 32usize, false), (180, 150, 70, 24, true)] {
-            let q = Tensor::randn(0.0f32, 1.0, (1, sq, 4, 128), &dev)?;
-            let k = Tensor::randn(0.0f32, 1.0, (1, sk, 2, 128), &dev)?;
-            let v = Tensor::randn(0.0f32, 1.0, (1, sk, 2, 128), &dev)?;
-            let got = attention_def107_fallback(&q, &k, &v, scale, causal, pg, win)?;
-            let ref64 = naive_def107_f64(&q, &k, &v, scale, causal, pg, win)?;
-            let (err, cos) = err_stats(&got, &ref64)?;
-            assert!(err < 1e-4 && cos > 0.999999, "DEF-107 fused f64 mismatch (sq={sq}, sk={sk}): err={err} cos={cos}");
-        }
-        std::env::remove_var("H3_FUSED_ATTN");
-        Ok(())
-    }
-
-    #[cfg(feature = "cuda")]
-    #[test]
     fn test_k6_fused_softmax_parity_and_bench() -> Result<()> {
         let Ok(dev) = Device::new_cuda(0) else { return Ok(()); };
+        if let Device::Cuda(c) = &dev {
+            let (regs, local_bytes) = crate::kernels::online_softmax_update_f32_stats(c)?;
+            println!("[test_k6] online_softmax_update_f32 regs={regs} local_bytes={local_bytes}");
+            assert_eq!(local_bytes, 0, "online_softmax_update_f32 spilled {local_bytes} bytes");
+        }
         let scale = 1.0 / (128.0f32).sqrt();
         // 1. Parity vs f64 & 2D Candle path across all edge cases
         for &(sq, sk, causal, win, qg, kg, fsq, fsk) in &[
             (1usize, 1usize, false, None, 0usize, 0usize, 1usize, 1usize),
             (67, 135, false, None, 0, 0, 67, 135),
             (300, 1100, false, None, 0, 0, 300, 1100),
+            (300, 2300, true, Some(400), 10, 5, 310, 2305),
             (130, 70, true, None, 0, 0, 130, 70),
             (80, 90, true, Some(12), 20, 15, 120, 130),
             (64, 64, false, Some(32), 200, 0, 300, 300),
@@ -882,6 +837,8 @@ mod tests {
             assert!(err < 1e-4 && cos > 0.999999, "Fused softmax mismatch (sq={sq}, sk={sk}): err={err} cos={cos}");
             let lf = l_fs.flatten_all()?.to_vec1::<f32>()?;
             let lb = l_base.flatten_all()?.to_vec1::<f32>()?;
+            let (o_fs2, _) = attention_2d_online_lse(&q, &k, &v, scale, causal, win, qg, kg, fsq, fsk)?;
+            assert_eq!(o_fs.flatten_all()?.to_vec1::<f32>()?, o_fs2.flatten_all()?.to_vec1::<f32>()?, "K3 determinism failed");
             for (x, y) in lf.iter().zip(lb.iter()) {
                 if x.is_infinite() || y.is_infinite() { assert_eq!(*x, *y); }
                 else { assert!((x - y).abs() < 1e-4, "LSE diff {x} vs {y}"); }

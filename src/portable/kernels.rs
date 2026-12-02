@@ -434,14 +434,6 @@ pub fn apply_score_mask_inplace(
 }
 
 
-pub fn flash_attn_f32_d128(
-    _q: &Tensor, _k: &Tensor, _v: &Tensor, _scale: f32,
-    _causal: bool, _causal_shift: isize, _window: Option<usize>,
-    _q_g_lo: usize, _k_g_lo: usize,
-) -> Result<(Tensor, Tensor)> {
-    candle_core::bail!("flash_attn_f32_d128 requires cuda")
-}
-
 
 pub fn online_softmax_update_f32(
     _s: &Tensor, _m: &Tensor, _l: &Tensor, _acc: &Tensor,

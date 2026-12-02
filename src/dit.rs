@@ -657,7 +657,10 @@ impl Dit {
             Some(other) => anyhow::bail!("Invalid H3_DTYPE={other:?}; expected f32|bf16|f16"),
             None => if is_ampere { DType::BF16 } else { DType::F32 },
         };
-        let arch_label = cc_info.map(|(a, _)| a).unwrap_or_else(|| "cpu/other".to_string());
+        let arch_label = cc_info.as_ref().map(|(a, _)| a.clone()).unwrap_or_else(|| "cpu/other".to_string());
+        let build_cap = option_env!("CUDA_COMPUTE_CAP").unwrap_or("runtime");
+        let runtime_cc = cc_info.as_ref().map(|(_, c)| *c).unwrap_or(0);
+        println!("[Dit::load] build_cap=sm_{}, runtime_cc=sm_{}", build_cap, runtime_cc);
         println!(
             "[Dit::load] arch={}, dtype={:?}, flash_attn={}, mmq={}",
             arch_label,
