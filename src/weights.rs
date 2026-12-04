@@ -1126,7 +1126,7 @@ impl QLinear {
         if x.device().is_metal() && matches!(self.fmt, QFormat::Int8 { .. }) && self.in_features % 64 == 0 {
             return self.forward_raw(x, &self.fetch(x.device())?, chunk);
         }
-        if x.device().is_cuda() && matches!(self.fmt, QFormat::AmpereW4A4Preswizzled { .. } | QFormat::AmpereW4A8Preswizzled { .. }) {
+        if x.device().is_cuda() && matches!(self.fmt, QFormat::AmpereW4A4Preswizzled { .. } | QFormat::AmpereW4A8Preswizzled { .. } | QFormat::GgufQuant { .. }) {
             return self.forward_raw(x, &self.fetch(x.device())?, chunk);
         }
         let w = self.dequant(x.device(), x.dtype())?;
@@ -1433,6 +1433,9 @@ impl QLinear {
                 Prepared::Int8(raw)
             }
             QFormat::GgufQuant { gtype: GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::IQ4XS } if mmq_enabled() && dev.is_cuda() && is_ampere && dtype == DType::BF16 => {
+                Prepared::Mmq(raw)
+            }
+            QFormat::GgufQuant { gtype: GgmlType::Q4K | GgmlType::Q6K } if std::env::var("H3_MMQ").map(|v| v != "0").unwrap_or(true) && dev.is_cuda() && dtype == DType::F32 && self.in_features % 256 == 0 => {
                 Prepared::Mmq(raw)
             }
             QFormat::GgufQuant { gtype: gtype @ (GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Q4_0) } if mmq_enabled() && dev.is_cuda() && dtype == DType::F32 && self.in_features % gtype.block_elements() == 0 => {

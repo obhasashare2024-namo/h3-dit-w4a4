@@ -16,6 +16,7 @@ RTX 3070 8GB / RTX 4060Ti / RTX 3060 12GB などのコンシューマ向け小�
 ## 目次
 
 - [主な特徴](#主な特徴)
+- [デュアルアーキテクチャ統合エンジン：H3 + LTX-2.5 AV-DiT & マルチモデル VAE](#デュアルアーキテクチャ統合エンジンh3--ltx-25-av-dit--マルチモデル-vae)
 - [アーキテクチャの分離・疎結合化の必要性](#アーキテクチャの分離疎結合化の必要性)
 - [公式 768P の呪縛を打破：3つの手作り低レイヤ基盤とネイティブ 1088P レンダリングの真実](#公式-768p-の呪縛を打破3つの手作り低レイヤ基盤とネイティブ-1088p-レンダリングの真実)
   - [1. 公式 768P 制約と PyTorch メモリの壁の深層分析](#1-公式-768p-制約と-pytorch-メモリの壁の深層分析)
@@ -56,6 +57,46 @@ RTX 3070 8GB / RTX 4060Ti / RTX 3060 12GB などのコンシューマ向け小�
   - **1080p 5秒 (80k tokens)**：**300.60秒** (1.97倍高速化、5分の壁を突破)。
   - **1080p 8秒 (121k tokens)**：**508.44秒** (1.79倍高速化、手書き純 Rust W4A4 + FA2 FP16 は初期 910.15秒から 401.71秒短縮、コミュニティ版 W4A8 比 1.61倍高速化、100% 数学的真値を保持；Attn8 版は 530.29秒)。
   - **1080p 12秒 (182k tokens)**：**1092.05秒** (FlashAttention-2 本番基準、純 FP16 ゼロ量子化ノイズ)；Phase 4A Attn8 版は **1125.42秒 ~ 1152.13秒**。
+
+---
+
+## デュアルアーキテクチャ統合エンジン：H3 + LTX-2.5 AV-DiT & マルチモデル VAE
+
+クレート・バイナリ・リポジトリ名（`h3-dit-w4a4` / `h3` / `server_9411`）を維持したまま、Pure Rust 推論エンジンは **MiniMax H3** と **LTX-2.5 AV-DiT** の両アーキテクチャを単一コードベースへ統合しました。共通 CUDA／ポータブル演算子、3層 `Placement` オフロード（`vram`/`ram`/`disk`）、およびモデル自動判別型マルチモデル VAE を共有します：
+
+| サブシステム | モジュール / CLI | MiniMax H3 | LTX-2.5 AV-DiT |
+|---|---|---|---|
+| **DiT コア** | `src/dit.rs`, `src/dit_ltx25.rs`, `src/variants.rs` | 47層 H3 DiT (`W4A4`/`INT8`/`GGUF`) | Pure Rust 1D Text Connectors + 48層 デュアルストリーム AV-DiT (`dp4a Q4_K`/`Q6_K`, `f64` RoPE) |
+| **Audio VAE** | `src/vae_audio.rs` (`AudioVae`) | 32 kHz ステレオ H3 AudioVAE | 48 kHz ステレオ `CausalAudioAutoencoder` + `VocoderWithBWE` (`SnakeBeta` カーネル) |
+| **Video VAE** | `src/vae_video.rs` (`VideoVae`) | H3 Causal 3D VideoVAE + エンコーダ | `CausalDiffusionVAE` (`NADiffusionDecoder` Stage 1–4 + 8ステップ Stage-5 + エンコーダ) |
+| **VAE デバイス指定** | `--video-device`, `--audio-device` (`auto\|gpu\|cpu\|cuda:N`) | 映像/音声を独立して GPU / CPU 指定 | 例：Video GPU + Audio CPU で 8 GB VRAM 競合を回避 |
+| **条件付けブリッジ** | `H3_LTX25_ENCODER_PORT` (既定 `9101`) | Pure Rust Qwen3-VL-32B (または `.edbin`) | 外部 CPU Gemma4 12B `/encode` + `/encode_first_frame` (`H3LT` バイナリ) |
+| **マルチモデルサーバ** | `server_9411` (`9004` / `9411`) + `h3 decode` | `/sample` -> `.edlat` -> `h3 decode` MP4+WAV | チェックポイント自動判別 `/sample` -> `H3LT` `.edlat` -> `h3 decode` MP4+WAV |
+
+### CLI クイック例 & GTX 1070 (`sm_61`, 8 GB VRAM) 実機 E2E ベンチマーク
+
+```bash
+# Pure Rust LTX-2.5 I2V エンドツーエンド生成 (CPU 9101 エンコーダ起動時)
+h3 generate \
+  -p "cinematic natural motion, soft daylight, gentle breeze" \
+  --image input_first_frame.jpg --width 512 --height 320 --length 25 --steps 8 --seed 42 \
+  --dit /mnt/4tbs/models/diffusion_models/ltx25_uncensored_v1.1-Q4_K_M.gguf \
+  --video-vae /mnt/4tbs/models/vae/ltx25_uncensored_video_vae.safetensors \
+  --audio-vae /mnt/4tbs/models/vae/ltx25_uncensored_audio_vae.safetensors \
+  --video-device gpu --audio-device cpu --preset auto -o out.mp4
+
+# .edlat デコード専用実行 (VAE のみ解決し DiT/TE の自動ダウンロードを行わない)
+h3 decode out.edlat --video-vae <vvae> --audio-vae <avae> --video-device gpu --audio-device cpu -o out.mp4
+```
+
+- **単体・オラクル数値検証 (`sm_61`, `--features cuda --lib -- --test-threads=1`)**: `33 passed; 0 failed; 1 ignored` (Connectors `cos=0.999992`, DiT 1ステップ `out_v cos=0.999836` / `out_a cos=0.999403`, AudioVAE GPU/CPU `cos=1.000000`, VideoVAE GPU/CPU `cos=0.997363`)。
+- **H3 Port `9004` + `h3 decode` (`768x448`, 73フレーム / `3.04s`, 6ステップ)**: DiT `/sample` `286.45s` (`47.74 s/step`), VideoVAE GPU `143.7s`, AudioVAE CPU `50.8s` -> `442,700` B H264 + 32 kHz ステレオ AAC。
+- **LTX-2.5 `h3 generate` (`512x320`, 25フレーム / `1.04s`, 8ステップ)**: DiT `~6.44 s/step`, VideoVAE GPU `32.9s`, AudioVAE CPU `31.7s`, 合計 `153.9s` -> `120,054` B H264 + 48 kHz ステレオ AAC。
+- **LTX-2.5 Port `9004` `server_9411` + `h3 decode` (`512x320`, 25フレーム / `1.04s`, 8ステップ)**: DiT `/sample` `57.53s` (`7.19 s/step`, `vram:18/ram:30`), VideoVAE GPU `39.9s`, AudioVAE CPU `31.6s` -> `114,515` B H264 + 48 kHz ステレオ AAC。
+- **Port `9003` (`server_9411 --mode vae`) 純 CPU RAM (`0 MiB VRAM`) & 8s ホットスワップ実測**:
+  - `server_9411 --port 9003 --mode vae` はデフォルトで `--video-device cpu --audio-device cpu` (`0 MiB VRAM`) で動作し、H3 / LTX-2.5 `.edlat` を自動判別、`minimax_h3_video_vae_int8_convrot.safetensors` (`2.7 GB`) を優先選択、空き VRAM `< 9 GiB` 時は自動で RAM→GPU ストリーミングに切り替えます。
+  - **LTX-2.5 8s (`512x320`, 193フレーム / `8.04s`, 8ステップ)**: `9004` DiT `253.17s` (`31.65 s/step`) + `9003` 純 CPU RAM VideoVAE `8,358.7s` + AudioVAE `258.7s` = **`8,872.00s`** (`747,466` B, 48 kHz ステレオ)。
+  - **単一 PID `9003` 再起動なしホットスワップ (`H3 INT8 ConvRot 1080p 8s -> LTX-2.5 -> H3 3s`, GPU Video + CPU Audio)**: Step 1 H3 `1920x1088` 192フレーム VideoVAE **`2,732.9s`** + AudioVAE `150.1s` (計 `2,896.72s`, `5,182,523` B, VRAM ~3.8 GiB) -> Step 2 LTX-2.5 `25`フレーム **`65.41s`** (`33.0s` + `31.7s`) -> Step 3 H3 `768x448` `73`フレーム **`187.05s`** (`135.7s` + `49.9s`)。
 
 ---
 

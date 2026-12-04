@@ -164,9 +164,11 @@ fn main() -> Result<()> {
     println!("Ground Truth (DequantArena + cuBLAS): {:.3} ms", ref_elapsed.as_secs_f64() * 1000.0);
 
     // 4. Compile MMQ kernel via NVRTC
+    let (arch, cc) = h3_rs::attn8::arch_of_device(&dev).unwrap_or_else(|| ("compute_61".into(), 61));
+    let arch = if cc >= 80 { "compute_86".to_string() } else { arch };
     let opts = candle_core::cuda_backend::cudarc::nvrtc::CompileOptions {
         use_fast_math: Some(false),
-        options: vec!["--std=c++17".into(), "--gpu-architecture=compute_86".into()],
+        options: vec!["--std=c++17".into(), format!("--gpu-architecture={arch}")],
         ..Default::default()
     };
     let ptx = compile_ptx_with_opts(MMQ_Q6K_SRC, opts)?;

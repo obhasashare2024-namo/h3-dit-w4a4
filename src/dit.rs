@@ -1155,7 +1155,7 @@ impl Dit {
             let offload_att = !force_gpu_att && (s > 140000 || free_vram_start < att_bytes_calc + 1_000_000_000);
             let att_bytes = if !offload_att { att_bytes_calc } else { 0 };
             let mid_dim = q.down.out_features + k.down.out_features + v.down.out_features;
-            let needed_mid_bytes = s * mid_dim * 2;
+            let needed_mid_bytes = s * mid_dim * self.dtype.size_in_bytes();
             let offload_mid = s > 140000 || free_vram_start < needed_mid_bytes + att_bytes + 1_000_000_000;
             println!("[attend_factorized] s={}, free VRAM={:.2} GB, mid_dim={}, needed_mid={:.2} GB, offload_att={}, offload_mid={}",
                 s, free_vram_start as f64 / 1e9, mid_dim, needed_mid_bytes as f64 / 1e9, offload_att, offload_mid);

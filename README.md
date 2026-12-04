@@ -16,6 +16,7 @@ Engineered specifically for consumer GPUs with limited VRAM (e.g., RTX 3070 8GB 
 ## Table of Contents
 
 - [Key Highlights](#key-highlights)
+- [Unified Dual-Architecture Engine: H3 + LTX-2.5 AV-DiT & Modular VAEs](#unified-dual-architecture-engine-h3--ltx-25-av-dit--modular-vaes)
 - [Architectural Decoupling: Why Monolithic DiT Fails](#architectural-decoupling-why-monolithic-dit-fails)
 - [Breaking the Official 768P Barrier: Three Handcrafted Pillars Enabling Native 1088P on 8GB VRAM](#breaking-the-official-768p-barrier-three-handcrafted-pillars-enabling-native-1088p-on-8gb-vram)
   - [1. Official 768P Clamp vs. PyTorch Memory Wall](#1-official-768p-clamp-vs-pytorch-memory-wall)
@@ -56,6 +57,46 @@ Engineered specifically for consumer GPUs with limited VRAM (e.g., RTX 3070 8GB 
   - **1080p 5s (80k tokens)**: **300.60s** (1.97x speedup, breaking the 5-minute barrier).
   - **1080p 8s (121k tokens)**: **508.44s** (1.79x speedup, handcrafted 100% Rust W4A4 + FA2 FP16 saving 401.71s vs 910.15s baseline, and 1.61x faster than community W4A8 @ 820.32s with 100% exact mathematical truth; Attn8 variant is 530.29s).
   - **1080p 12s (182k tokens)**: **1092.05s** (FlashAttention-2 production baseline, pure FP16/BF16 zero quantization noise); Phase 4A Attn8 variant is **1125.42s ~ 1152.13s**.
+
+---
+
+## Unified Dual-Architecture Engine: H3 + LTX-2.5 AV-DiT & Modular VAEs
+
+Keeping the crate, binary, and repo name unchanged (`h3-dit-w4a4` / `h3` / `server_9411`), the pure-Rust inference stack now supports **both** **MiniMax H3** and **LTX-2.5 AV-DiT** sharing common GPU/portable operators, 3-tier `Placement` streaming (`vram`/`ram`/`disk`), and auto-detecting multi-model VAEs:
+
+| Subsystem | Module / CLI | MiniMax H3 | LTX-2.5 AV-DiT |
+|---|---|---|---|
+| **DiT Architecture** | `src/dit.rs`, `src/dit_ltx25.rs`, `src/variants.rs` | 47L H3 DiT (`W4A4`/`INT8`/`GGUF`) | Pure-Rust 1D Text Connectors + 48L Dual-Stream AV-DiT (`dp4a Q4_K`/`Q6_K`, `f64` RoPE) |
+| **Audio VAE** | `src/vae_audio.rs` (`AudioVae`) | 32 kHz Stereo H3 AudioVAE | 48 kHz Stereo `CausalAudioAutoencoder` + `VocoderWithBWE` (`SnakeBeta` CUDA & portable) |
+| **Video VAE** | `src/vae_video.rs` (`VideoVae`) | H3 Causal 3D VideoVAE + `AudioEncoder` | `CausalDiffusionVAE` (`NADiffusionDecoder` Stages 1–4 + 8-step Stage-5 + `Ltx25VideoEncoder`) |
+| **VAE Device Control** | `--video-device`, `--audio-device` (`auto\|gpu\|cpu\|cuda:N`) | Independent GPU / CPU placement | Independent GPU / CPU placement (e.g. Video GPU + Audio CPU on 8 GB cards) |
+| **Conditioning Bridge** | `H3_LTX25_ENCODER_PORT` (default `9101`) | Pure-Rust Qwen3-VL-32B (or external `.edbin`) | External CPU Gemma4 12B `/encode` + `/encode_first_frame` (`H3LT` binary format) |
+| **Multi-Arch Server** | `server_9411` (ports `9004` / `9411`) + `h3 decode` | `/sample` -> `.edlat` -> `h3 decode` MP4+WAV | Auto-detected `.gguf`/`.safetensors` `/sample` -> `H3LT` `.edlat` -> `h3 decode` MP4+WAV |
+
+### Quick CLI & Observed GTX 1070 (`sm_61`, 8 GB VRAM) End-to-End Benchmarks
+
+```bash
+# Pure-Rust LTX-2.5 I2V end-to-end (with CPU 9101 conditioning server running)
+h3 generate \
+  -p "cinematic natural motion, soft daylight, gentle breeze" \
+  --image input_first_frame.jpg --width 512 --height 320 --length 25 --steps 8 --seed 42 \
+  --dit /mnt/4tbs/models/diffusion_models/ltx25_uncensored_v1.1-Q4_K_M.gguf \
+  --video-vae /mnt/4tbs/models/vae/ltx25_uncensored_video_vae.safetensors \
+  --audio-vae /mnt/4tbs/models/vae/ltx25_uncensored_audio_vae.safetensors \
+  --video-device gpu --audio-device cpu --preset auto -o out.mp4
+
+# Decode an H3 or LTX-2.5 .edlat directly (VAE-only resolution; no DiT/TE download)
+h3 decode out.edlat --video-vae <vvae> --audio-vae <avae> --video-device gpu --audio-device cpu -o out.mp4
+```
+
+- **Oracle Parity (`sm_61`, `--features cuda --lib -- --test-threads=1`)**: `33 passed; 0 failed; 1 ignored` (Connectors `cos=0.999992`, DiT 1-step `out_v cos=0.999836` / `out_a cos=0.999403`, AudioVAE GPU/CPU `cos=1.000000`, VideoVAE GPU/CPU `cos=0.997363`).
+- **H3 Port `9004` + `h3 decode` (`768x448`, 73 frames / `3.04s`, 6 steps)**: DiT `/sample` `286.45s` (`47.74 s/step`), VideoVAE GPU `143.7s`, AudioVAE CPU `50.8s` -> `442,700` B H264 + AAC 32 kHz stereo.
+- **LTX-2.5 `h3 generate` (`512x320`, 25 frames / `1.04s`, 8 steps)**: DiT `~6.44 s/step`, VideoVAE GPU `32.9s`, AudioVAE CPU `31.7s`, total `153.9s` -> `120,054` B H264 + AAC 48 kHz stereo.
+- **LTX-2.5 Port `9004` `server_9411` + `h3 decode` (`512x320`, 25 frames / `1.04s`, 8 steps)**: DiT `/sample` `57.53s` (`7.19 s/step`, `vram:18/ram:30`), VideoVAE GPU `39.9s`, AudioVAE CPU `31.6s` -> `114,515` B H264 + AAC 48 kHz stereo.
+- **Port `9003` (`server_9411 --mode vae`) Pure CPU RAM (`0 MiB VRAM`) & 8s E2E**:
+  - `server_9411 --port 9003 --mode vae` defaults to `--video-device cpu --audio-device cpu` (`0 MiB VRAM`), auto-detects H3 vs LTX-2.5 `.edlat` latents, prefers `minimax_h3_video_vae_int8_convrot.safetensors` (`2.7 GB`), and streams H3 VideoVAE layers from RAM when free VRAM `< 9 GiB`.
+  - **LTX-2.5 8s (`512x320`, 193 frames / `8.04s`, 8 steps)**: `9004` DiT `253.17s` (`31.65 s/step`) + `9003` pure CPU RAM VideoVAE `8,358.7s` + AudioVAE `258.7s` = **`8,872.00s`** (`747,466` B, 48 kHz stereo).
+  - **Single-PID `9003` Zero-Restart Hot-Swap (`H3 INT8 ConvRot 1080p 8s -> LTX-2.5 -> H3 3s`, GPU Video + CPU Audio)**: Step 1 H3 `1920x1088` 192 frames VideoVAE **`2,732.9s`** + AudioVAE `150.1s` (`2,896.72s` total, `5,182,523` B, ~3.8 GiB VRAM) -> Step 2 LTX-2.5 `25` frames **`65.41s`** (`33.0s` video + `31.7s` audio) -> Step 3 H3 `768x448` `73` frames **`187.05s`** (`135.7s` video + `49.9s` audio).
 
 ---
 

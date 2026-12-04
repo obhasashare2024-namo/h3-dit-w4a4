@@ -2695,7 +2695,706 @@ flash_attn_dp4a_d128(
     }
 }
 
+
+// ==================== Zero-Spill DP4A Q4_K / Q6_K GEMM (sm_61+) ====================
+__device__ __forceinline__ int mmq_dp4a_s8(int a, int b, int c) {
+    int r;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    return r;
+}
+
+__device__ __forceinline__ int mmq_dp4a_u8s8(u32 a, int b, int c) {
+    int r;
+    asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    return r;
+}
+
+__device__ __forceinline__ u32 mmq_load_u32_u2(const u8* p) {
+    const u16* p16 = (const u16*)p;
+    return (u32)p16[0] | ((u32)p16[1] << 16);
+}
+
+__device__ __forceinline__ int mmq_u6_to_s8x4(u32 u) {
+    return (int)(((u | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+}
+
+extern "C" __global__ void quantize_q8_1_any(
+    const void* __restrict__ X,
+    int x_kind,
+    int* __restrict__ Xq,
+    float2* __restrict__ Xds,
+    int total_blocks
+) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int bidx = (blockIdx.x << 3) + warp;
+    if (bidx >= total_blocks) return;
+
+    __shared__ signed char sm_q[8][32];
+    float v = ldf(X, x_kind, (size_t)bidx * 32 + lane);
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+
+    float d = amax * (1.0f / 127.0f);
+    float inv = (d > 1e-30f) ? (1.0f / d) : 0.0f;
+    int q = max(-127, min(127, __float2int_rn(v * inv)));
+    sm_q[warp][lane] = (signed char)q;
+
+    int sum_q = q;
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1)
+        sum_q += __shfl_xor_sync(0xffffffff, sum_q, off);
+    __syncwarp();
+
+    if (lane < 8) {
+        Xq[(size_t)bidx * 8 + lane] = ((const int*)sm_q[warp])[lane];
+    }
+    if (lane == 0) {
+        Xds[bidx] = make_float2(d, d * (float)sum_q);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+gemm_q4_k_dp4a_bn64(
+    const int* __restrict__ Xq, const float2* __restrict__ Xds,
+    const void* __restrict__ W_raw, void* __restrict__ Y, int y_kind,
+    int M, int N, int K
+) {
+    const int tid = threadIdx.x;
+    const int ty = tid >> 4;
+    const int tx = tid & 15;
+    const int m0 = blockIdx.y * 64;
+    const int n0 = blockIdx.x * 64;
+
+    __shared__ __align__(16) int sm_X[64][12];
+    __shared__ __align__(16) int sm_W[64][12];
+    __shared__ float sm_Xd[64];
+    __shared__ float sm_Xs[64];
+    __shared__ float sm_Wd[64];
+    __shared__ float sm_Wm[64];
+
+    float acc[4][4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r)
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) acc[r][c] = 0.0f;
+
+    const block_q4_K* W = (const block_q4_K*)W_raw;
+    const int num_sb = K / 256;
+    const int num_b32 = K / 32;
+    const int num_i32 = K / 4;
+    const int wr = tid >> 2;
+    const int wc4 = tid & 3;
+    const int gn_load = n0 + wr;
+
+    for (int sb = 0; sb < num_sb; ++sb) {
+        const block_q4_K* blk = (gn_load < N) ? (W + (size_t)gn_load * num_sb + sb) : nullptr;
+        float dall = blk ? h2f(blk->d) : 0.0f;
+        float dmin = blk ? h2f(blk->dmin) : 0.0f;
+
+        for (int j = 0; j < 8; ++j) {
+            int k_sub = sb * 8 + j;
+            if (tid < 128) {
+                int xr = tid >> 1;
+                int xc4 = tid & 1;
+                int gm = m0 + xr;
+                *(int4*)(&sm_X[xr][xc4 * 4]) = (gm < M)
+                    ? *(const int4*)(Xq + (size_t)gm * num_i32 + k_sub * 8 + xc4 * 4)
+                    : make_int4(0, 0, 0, 0);
+            } else if (tid < 192) {
+                int xr = tid - 128;
+                int gm = m0 + xr;
+                float2 ds = (gm < M) ? Xds[(size_t)gm * num_b32 + k_sub] : make_float2(0.0f, 0.0f);
+                sm_Xd[xr] = ds.x;
+                sm_Xs[xr] = ds.y;
+            }
+            if (blk) {
+                int il = j >> 1;
+                int high = j & 1;
+                const u32* q32 = (const u32*)(blk->qs + 32 * il + wc4 * 8);
+                u32 v0 = q32[0], v1 = q32[1];
+                sm_W[wr][wc4 * 2 + 0] = (int)(high ? ((v0 >> 4) & 0x0F0F0F0Fu) : (v0 & 0x0F0F0F0Fu));
+                sm_W[wr][wc4 * 2 + 1] = (int)(high ? ((v1 >> 4) & 0x0F0F0F0Fu) : (v1 & 0x0F0F0F0Fu));
+                if (wc4 == 0) {
+                    u8 sc, m;
+                    get_scale_min_k4(j, blk->scales, sc, m);
+                    sm_Wd[wr] = dall * (float)sc;
+                    sm_Wm[wr] = dmin * (float)m;
+                }
+            } else {
+                sm_W[wr][wc4 * 2 + 0] = 0;
+                sm_W[wr][wc4 * 2 + 1] = 0;
+                if (wc4 == 0) { sm_Wd[wr] = 0.0f; sm_Wm[wr] = 0.0f; }
+            }
+            __syncthreads();
+
+            int dot[4][4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r)
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) dot[r][c] = 0;
+
+            #pragma unroll
+            for (int k4 = 0; k4 < 2; ++k4) {
+                int4 xv[4], wv[4];
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) xv[r] = *(const int4*)(&sm_X[ty + r * 16][k4 * 4]);
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) wv[c] = *(const int4*)(&sm_W[tx + c * 16][k4 * 4]);
+                #pragma unroll
+                for (int r = 0; r < 4; ++r)
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        dot[r][c] = mmq_dp4a_s8(wv[c].x, xv[r].x, dot[r][c]);
+                        dot[r][c] = mmq_dp4a_s8(wv[c].y, xv[r].y, dot[r][c]);
+                        dot[r][c] = mmq_dp4a_s8(wv[c].z, xv[r].z, dot[r][c]);
+                        dot[r][c] = mmq_dp4a_s8(wv[c].w, xv[r].w, dot[r][c]);
+                    }
+            }
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                float xd = sm_Xd[ty + r * 16];
+                float xs = sm_Xs[ty + r * 16];
+                #pragma unroll
+                for (int c = 0; c < 4; ++c)
+                    acc[r][c] += xd * sm_Wd[tx + c * 16] * (float)dot[r][c] - sm_Wm[tx + c * 16] * xs;
+            }
+            __syncthreads();
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        int gm = m0 + ty + r * 16;
+        if (gm < M) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                int gn = n0 + tx + c * 16;
+                if (gn < N) stf(Y, y_kind, (size_t)gm * N + gn, acc[r][c]);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+gemm_q4_k_dp4a_bn128(
+    const int* __restrict__ Xq, const float2* __restrict__ Xds,
+    const void* __restrict__ W_raw, void* __restrict__ Y, int y_kind,
+    int M, int N, int K
+) {
+    const int tid = threadIdx.x;
+    const int ty = tid >> 4;
+    const int tx = tid & 15;
+    const int m0 = blockIdx.y * 64;
+    const int n0 = blockIdx.x * 128;
+
+    __shared__ int   sm_X[2][8][64 + 4];
+    __shared__ u32   sm_W[2][8][128 + 4];
+    __shared__ float sm_Xd[2][64], sm_Xs[2][64];
+    __shared__ float sm_Wd[2][128], sm_Wm[2][128];
+
+    float acc[4][8];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r)
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) acc[r][c] = 0.0f;
+
+    const block_q4_K* W = (const block_q4_K*)W_raw;
+    const int num_sb = K / 256;
+    const int num_b32 = K / 32;
+    const int num_i32 = K / 4;
+    const int wr = tid >> 1;
+    const int wc2 = tid & 1;
+    const int gn_load = n0 + wr;
+
+    for (int sb = 0; sb < num_sb; ++sb) {
+        const block_q4_K* blk = (gn_load < N) ? (W + (size_t)gn_load * num_sb + sb) : nullptr;
+        float dall = blk ? h2f(blk->d) : 0.0f;
+        float dmin = blk ? h2f(blk->dmin) : 0.0f;
+
+        for (int il = 0; il < 4; ++il) {
+            uint4 q16 = blk ? *(const uint4*)(blk->qs + 32 * il + wc2 * 16) : make_uint4(0, 0, 0, 0);
+            for (int h = 0; h < 2; ++h) {
+                int j = il * 2 + h;
+                int buf = j & 1;
+                int k_sub = sb * 8 + j;
+
+                if (tid < 128) {
+                    int xr = tid >> 1;
+                    int xc4 = tid & 1;
+                    int gm = m0 + xr;
+                    int4 xv = (gm < M)
+                        ? *(const int4*)(Xq + (size_t)gm * num_i32 + k_sub * 8 + xc4 * 4)
+                        : make_int4(0, 0, 0, 0);
+                    sm_X[buf][xc4 * 4 + 0][xr] = xv.x;
+                    sm_X[buf][xc4 * 4 + 1][xr] = xv.y;
+                    sm_X[buf][xc4 * 4 + 2][xr] = xv.z;
+                    sm_X[buf][xc4 * 4 + 3][xr] = xv.w;
+                } else if (tid < 192) {
+                    int xr = tid - 128;
+                    int gm = m0 + xr;
+                    float2 ds = (gm < M) ? Xds[(size_t)gm * num_b32 + k_sub] : make_float2(0.0f, 0.0f);
+                    sm_Xd[buf][xr] = ds.x;
+                    sm_Xs[buf][xr] = ds.y;
+                }
+
+                u32 mask = h ? 0xF0F0F0F0u : 0x0F0F0F0Fu;
+                sm_W[buf][wc2 * 4 + 0][wr] = q16.x & mask;
+                sm_W[buf][wc2 * 4 + 1][wr] = q16.y & mask;
+                sm_W[buf][wc2 * 4 + 2][wr] = q16.z & mask;
+                sm_W[buf][wc2 * 4 + 3][wr] = q16.w & mask;
+
+                if (wc2 == 0) {
+                    if (blk) {
+                        u8 sc, m;
+                        get_scale_min_k4(j, blk->scales, sc, m);
+                        sm_Wd[buf][wr] = dall * (float)sc * (h ? 0.0625f : 1.0f);
+                        sm_Wm[buf][wr] = dmin * (float)m;
+                    } else {
+                        sm_Wd[buf][wr] = 0.0f;
+                        sm_Wm[buf][wr] = 0.0f;
+                    }
+                }
+                __syncthreads();
+
+                int dot[4][8];
+                #pragma unroll
+                for (int r = 0; r < 4; ++r)
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c) dot[r][c] = 0;
+
+                #pragma unroll
+                for (int kk = 0; kk < 8; ++kk) {
+                    int xv[4];
+                    u32 wv[8];
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r) xv[r] = sm_X[buf][kk][ty + r * 16];
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c) wv[c] = sm_W[buf][kk][tx + c * 16];
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r)
+                        #pragma unroll
+                        for (int c = 0; c < 8; ++c)
+                            dot[r][c] = mmq_dp4a_u8s8(wv[c], xv[r], dot[r][c]);
+                }
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    float xd = sm_Xd[buf][ty + r * 16];
+                    float xs = sm_Xs[buf][ty + r * 16];
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c)
+                        acc[r][c] += xd * sm_Wd[buf][tx + c * 16] * (float)dot[r][c] - sm_Wm[buf][tx + c * 16] * xs;
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        int gm = m0 + ty + r * 16;
+        if (gm < M) {
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                int gn = n0 + tx + c * 16;
+                if (gn < N) stf(Y, y_kind, (size_t)gm * N + gn, acc[r][c]);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+gemm_q6_k_dp4a_bn64(
+    const int* __restrict__ Xq, const float2* __restrict__ Xds,
+    const void* __restrict__ W_raw, void* __restrict__ Y, int y_kind,
+    int M, int N, int K
+) {
+    const int tid = threadIdx.x;
+    const int ty = tid >> 4;
+    const int tx = tid & 15;
+    const int m0 = blockIdx.y * 64;
+    const int n0 = blockIdx.x * 64;
+
+    __shared__ __align__(16) int sm_X[64][12];
+    __shared__ __align__(16) int sm_W[64][12];
+    __shared__ float sm_Xd[64];
+    __shared__ float sm_Wd0[64];
+    __shared__ float sm_Wd1[64];
+
+    float acc[4][4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r)
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) acc[r][c] = 0.0f;
+
+    const block_q6_K* W = (const block_q6_K*)W_raw;
+    const int num_sb = K / 256;
+    const int num_b32 = K / 32;
+    const int num_i32 = K / 4;
+    const int wr = tid >> 2;
+    const int wc4 = tid & 3;
+    const int gn_load = n0 + wr;
+
+    for (int sb = 0; sb < num_sb; ++sb) {
+        const block_q6_K* blk = (gn_load < N) ? (W + (size_t)gn_load * num_sb + sb) : nullptr;
+        float dall = blk ? h2f(blk->d) : 0.0f;
+
+        for (int j = 0; j < 8; ++j) {
+            int k_sub = sb * 8 + j;
+            if (tid < 128) {
+                int xr = tid >> 1;
+                int xc4 = tid & 1;
+                int gm = m0 + xr;
+                *(int4*)(&sm_X[xr][xc4 * 4]) = (gm < M)
+                    ? *(const int4*)(Xq + (size_t)gm * num_i32 + k_sub * 8 + xc4 * 4)
+                    : make_int4(0, 0, 0, 0);
+            } else if (tid < 192) {
+                int xr = tid - 128;
+                int gm = m0 + xr;
+                sm_Xd[xr] = (gm < M) ? Xds[(size_t)gm * num_b32 + k_sub].x : 0.0f;
+            }
+
+            if (blk) {
+                int ip = j >> 2;
+                int s4 = j & 3;
+                const u8* ql = blk->ql + 64 * ip + ((s4 & 1) ? 32 : 0) + wc4 * 8;
+                const u8* qh = blk->qh + 32 * ip + wc4 * 8;
+                int qh_shift = s4 * 2;
+                int ql_high = (s4 >= 2);
+                int p0 = 0, p1 = 0;
+                #pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    u8 l0 = ql[l], h0 = qh[l];
+                    int w0 = ((ql_high ? (l0 >> 4) : (l0 & 0xF)) | (((h0 >> qh_shift) & 3) << 4)) - 32;
+                    p0 |= (w0 & 0xFF) << (l * 8);
+                    u8 l1 = ql[4 + l], h1 = qh[4 + l];
+                    int w1 = ((ql_high ? (l1 >> 4) : (l1 & 0xF)) | (((h1 >> qh_shift) & 3) << 4)) - 32;
+                    p1 |= (w1 & 0xFF) << (l * 8);
+                }
+                sm_W[wr][wc4 * 2 + 0] = p0;
+                sm_W[wr][wc4 * 2 + 1] = p1;
+                if (wc4 == 0) {
+                    const signed char* sc = blk->scales + 8 * ip + 2 * s4;
+                    sm_Wd0[wr] = dall * (float)sc[0];
+                    sm_Wd1[wr] = dall * (float)sc[1];
+                }
+            } else {
+                sm_W[wr][wc4 * 2 + 0] = 0;
+                sm_W[wr][wc4 * 2 + 1] = 0;
+                if (wc4 == 0) { sm_Wd0[wr] = 0.0f; sm_Wd1[wr] = 0.0f; }
+            }
+            __syncthreads();
+
+            #pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                int dot[4][4];
+                #pragma unroll
+                for (int r = 0; r < 4; ++r)
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) dot[r][c] = 0;
+                int4 xv[4], wv[4];
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) xv[r] = *(const int4*)(&sm_X[ty + r * 16][sub * 4]);
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) wv[c] = *(const int4*)(&sm_W[tx + c * 16][sub * 4]);
+                #pragma unroll
+                for (int r = 0; r < 4; ++r)
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        dot[r][c] = mmq_dp4a_s8(wv[c].x, xv[r].x, dot[r][c]);
+                        dot[r][c] = mmq_dp4a_s8(wv[c].y, xv[r].y, dot[r][c]);
+                        dot[r][c] = mmq_dp4a_s8(wv[c].z, xv[r].z, dot[r][c]);
+                        dot[r][c] = mmq_dp4a_s8(wv[c].w, xv[r].w, dot[r][c]);
+                    }
+                const float* wd = sub ? sm_Wd1 : sm_Wd0;
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    float xd = sm_Xd[ty + r * 16];
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c)
+                        acc[r][c] += xd * wd[tx + c * 16] * (float)dot[r][c];
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        int gm = m0 + ty + r * 16;
+        if (gm < M) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                int gn = n0 + tx + c * 16;
+                if (gn < N) stf(Y, y_kind, (size_t)gm * N + gn, acc[r][c]);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+gemm_q6_k_dp4a_bn128(
+    const int* __restrict__ Xq, const float2* __restrict__ Xds,
+    const void* __restrict__ W_raw, void* __restrict__ Y, int y_kind,
+    int M, int N, int K
+) {
+    const int tid = threadIdx.x;
+    const int ty = tid >> 4;
+    const int tx = tid & 15;
+    const int m0 = blockIdx.y * 64;
+    const int n0 = blockIdx.x * 128;
+
+    __shared__ int   sm_X[2][4][64 + 4];
+    __shared__ int   sm_W[2][4][128 + 4];
+    __shared__ float sm_Xd[64];
+    __shared__ float sm_Wd[2][128];
+
+    float acc[4][8];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r)
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) acc[r][c] = 0.0f;
+
+    const block_q6_K* W = (const block_q6_K*)W_raw;
+    const int num_sb = K / 256;
+    const int num_b32 = K / 32;
+    const int num_i32 = K / 4;
+    const int wr = tid >> 1;
+    const int wc2 = tid & 1;
+    const int gn_load = n0 + wr;
+
+    for (int sb = 0; sb < num_sb; ++sb) {
+        const block_q6_K* blk = (gn_load < N) ? (W + (size_t)gn_load * num_sb + sb) : nullptr;
+        float dw = blk ? h2f(blk->d) : 0.0f;
+
+        for (int ih = 0; ih < 2; ++ih) {
+            u32 ql0[4] = {0, 0, 0, 0}, ql1[4] = {0, 0, 0, 0}, qh[4] = {0, 0, 0, 0};
+            if (blk) {
+                const u8* p_ql0 = blk->ql + 64 * ih + 16 * wc2;
+                const u8* p_ql1 = p_ql0 + 32;
+                const u8* p_qh  = blk->qh + 32 * ih + 16 * wc2;
+                #pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    ql0[g] = mmq_load_u32_u2(p_ql0 + 4 * g);
+                    ql1[g] = mmq_load_u32_u2(p_ql1 + 4 * g);
+                    qh[g]  = mmq_load_u32_u2(p_qh  + 4 * g);
+                }
+            }
+            for (int qidx = 0; qidx < 4; ++qidx) {
+                #pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    u32 u = 0;
+                    if      (qidx == 0) u = (ql0[g] & 0x0F0F0F0Fu) | ((qh[g] & 0x03030303u) << 4);
+                    else if (qidx == 1) u = (ql1[g] & 0x0F0F0F0Fu) | ((qh[g] & 0x0C0C0C0Cu) << 2);
+                    else if (qidx == 2) u = ((ql0[g] >> 4) & 0x0F0F0F0Fu) | (qh[g] & 0x30303030u);
+                    else                u = ((ql1[g] >> 4) & 0x0F0F0F0Fu) | ((qh[g] & 0xC0C0C0C0u) >> 2);
+                    sm_W[wc2][g][wr] = mmq_u6_to_s8x4(u);
+                }
+                sm_Wd[wc2][wr] = blk ? (dw * (float)blk->scales[8 * ih + 2 * qidx + wc2]) : 0.0f;
+
+                int k_sub = sb * 8 + ih * 4 + qidx;
+                if (tid < 64) {
+                    int gm = m0 + tid;
+                    int4 xv = (gm < M) ? *(const int4*)(Xq + (size_t)gm * num_i32 + k_sub * 8 + 0) : make_int4(0, 0, 0, 0);
+                    sm_X[0][0][tid] = xv.x; sm_X[0][1][tid] = xv.y; sm_X[0][2][tid] = xv.z; sm_X[0][3][tid] = xv.w;
+                    sm_Xd[tid] = (gm < M) ? Xds[(size_t)gm * num_b32 + k_sub].x : 0.0f;
+                } else if (tid < 128) {
+                    int r2 = tid - 64;
+                    int gm = m0 + r2;
+                    int4 xv = (gm < M) ? *(const int4*)(Xq + (size_t)gm * num_i32 + k_sub * 8 + 4) : make_int4(0, 0, 0, 0);
+                    sm_X[1][0][r2] = xv.x; sm_X[1][1][r2] = xv.y; sm_X[1][2][r2] = xv.z; sm_X[1][3][r2] = xv.w;
+                }
+                __syncthreads();
+
+                #pragma unroll
+                for (int is = 0; is < 2; ++is) {
+                    int dot[4][8];
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r)
+                        #pragma unroll
+                        for (int c = 0; c < 8; ++c) dot[r][c] = 0;
+                    #pragma unroll
+                    for (int kk = 0; kk < 4; ++kk) {
+                        int xv[4], wv[8];
+                        #pragma unroll
+                        for (int r = 0; r < 4; ++r) xv[r] = sm_X[is][kk][ty + r * 16];
+                        #pragma unroll
+                        for (int c = 0; c < 8; ++c) wv[c] = sm_W[is][kk][tx + c * 16];
+                        #pragma unroll
+                        for (int r = 0; r < 4; ++r)
+                            #pragma unroll
+                            for (int c = 0; c < 8; ++c)
+                                dot[r][c] = mmq_dp4a_s8(wv[c], xv[r], dot[r][c]);
+                    }
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        float xd = sm_Xd[ty + r * 16];
+                        #pragma unroll
+                        for (int c = 0; c < 8; ++c)
+                            acc[r][c] += xd * sm_Wd[is][tx + c * 16] * (float)dot[r][c];
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        int gm = m0 + ty + r * 16;
+        if (gm < M) {
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                int gn = n0 + tx + c * 16;
+                if (gn < N) stf(Y, y_kind, (size_t)gm * N + gn, acc[r][c]);
+            }
+        }
+    }
+}
+
+// ==================== LTX-2.5 RoPE / NA3D / SnakeBeta Kernels ====================
+extern "C" __global__ void rope_ltx25(
+    const void* __restrict__ x, int xkind,
+    const float* __restrict__ cos_t,
+    const float* __restrict__ sin_t,
+    void* __restrict__ out, int okind,
+    unsigned long long total_pairs, int H, int D, int cos_heads, int split_pe
+) {
+    int half = D >> 1;
+    for (unsigned long long idx = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
+         idx < total_pairs;
+         idx += (unsigned long long)blockDim.x * gridDim.x) {
+        int pair = (int)(idx % (unsigned long long)half);
+        unsigned long long th = idx / (unsigned long long)half;
+        int h = (int)(th % (unsigned long long)H);
+        unsigned long long s = th / (unsigned long long)H;
+        int ch = (cos_heads == 1) ? 0 : h;
+        size_t cs_idx = ((size_t)s * (size_t)cos_heads + (size_t)ch) * (size_t)half + (size_t)pair;
+        float c = cos_t[cs_idx];
+        float sn = sin_t[cs_idx];
+        size_t base = (size_t)th * (size_t)D;
+        size_t i0 = split_pe ? (base + (size_t)pair) : (base + (size_t)(2 * pair));
+        size_t i1 = split_pe ? (base + (size_t)half + (size_t)pair) : (base + (size_t)(2 * pair + 1));
+        float a = ldf(x, xkind, i0);
+        float b = ldf(x, xkind, i1);
+        stf(out, okind, i0, a * c - b * sn);
+        stf(out, okind, i1, a * sn + b * c);
+    }
+}
+
+__device__ __forceinline__ void na3d_axis_bounds(int pos, int len, int k, int causal, int& s, int& e) {
+    if (causal) {
+        s = pos - k + 1;
+        if (s < 0) s = 0;
+        e = pos + 1;
+    } else {
+        int ke = (k < len) ? k : len;
+        int lo = len - ke;
+        s = pos - (ke >> 1);
+        if (s < 0) s = 0;
+        if (s > lo) s = lo;
+        e = s + ke;
+    }
+}
+
+extern "C" __global__ void na3d_fwd(
+    const void* __restrict__ Q,
+    const void* __restrict__ K,
+    const void* __restrict__ V,
+    int in_kind,
+    void* __restrict__ O,
+    int out_kind,
+    int B, int T, int H, int W, int NH, int D,
+    int kt, int kh, int kw, int causal_mask, float scale
+) {
+    unsigned long long total_q = (unsigned long long)B * T * H * W * NH;
+    unsigned long long warp_id = ((unsigned long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (warp_id >= total_q) return;
+    int lane = threadIdx.x & 31;
+
+    unsigned long long rem = warp_id;
+    int head = (int)(rem % (unsigned long long)NH); rem /= (unsigned long long)NH;
+    int wq   = (int)(rem % (unsigned long long)W);  rem /= (unsigned long long)W;
+    int hq   = (int)(rem % (unsigned long long)H);  rem /= (unsigned long long)H;
+    int tq   = (int)(rem % (unsigned long long)T);  rem /= (unsigned long long)T;
+    int b    = (int)rem;
+
+    int ts, te, hs, he, ws, we;
+    na3d_axis_bounds(tq, T, kt, (causal_mask >> 0) & 1, ts, te);
+    na3d_axis_bounds(hq, H, kh, (causal_mask >> 1) & 1, hs, he);
+    na3d_axis_bounds(wq, W, kw, (causal_mask >> 2) & 1, ws, we);
+
+    size_t q_base = (size_t)warp_id * (size_t)D;
+    float qr[4] = {0.f, 0.f, 0.f, 0.f};
+    float oa[4] = {0.f, 0.f, 0.f, 0.f};
+    int n_slices = (D + 31) >> 5;
+    if (n_slices > 4) n_slices = 4;
+    for (int s = 0; s < n_slices; ++s) {
+        int d = lane + (s << 5);
+        if (d < D) qr[s] = ldf(Q, in_kind, q_base + (size_t)d);
+    }
+
+    const float NEG_INF = __int_as_float((int)0xff800000);
+    float m_run = NEG_INF;
+    float l_run = 0.0f;
+
+    for (int it = ts; it < te; ++it) {
+        for (int ih = hs; ih < he; ++ih) {
+            for (int iw = ws; iw < we; ++iw) {
+                size_t kv_base = (((((size_t)b * (size_t)T + (size_t)it) * (size_t)H + (size_t)ih) * (size_t)W + (size_t)iw) * (size_t)NH + (size_t)head) * (size_t)D;
+                float dot = 0.0f;
+                for (int s = 0; s < n_slices; ++s) {
+                    int d = lane + (s << 5);
+                    if (d < D) dot += qr[s] * ldf(K, in_kind, kv_base + (size_t)d);
+                }
+                #pragma unroll
+                for (int off = 16; off >= 1; off >>= 1)
+                    dot += __shfl_xor_sync(0xffffffff, dot, off);
+                float score = dot * scale;
+                float m_new = (m_run == NEG_INF || score > m_run) ? score : m_run;
+                float alpha = (m_run == NEG_INF) ? 0.0f : expf(m_run - m_new);
+                float p = expf(score - m_new);
+                l_run = l_run * alpha + p;
+                m_run = m_new;
+                for (int s = 0; s < n_slices; ++s) {
+                    int d = lane + (s << 5);
+                    if (d < D) {
+                        float vv = ldf(V, in_kind, kv_base + (size_t)d);
+                        oa[s] = oa[s] * alpha + p * vv;
+                    }
+                }
+            }
+        }
+    }
+
+    float inv_l = (l_run > 1e-38f) ? (1.0f / l_run) : 0.0f;
+    for (int s = 0; s < n_slices; ++s) {
+        int d = lane + (s << 5);
+        if (d < D) stf(O, out_kind, q_base + (size_t)d, oa[s] * inv_l);
+    }
+}
+
+extern "C" __global__ void snake_beta(
+    const void* __restrict__ x, int xkind,
+    const float* __restrict__ alpha,
+    const float* __restrict__ beta,
+    void* __restrict__ out, int okind,
+    int log_params, unsigned long long total, int C, unsigned long long L
+) {
+    for (unsigned long long i = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
+         i < total;
+         i += (unsigned long long)blockDim.x * gridDim.x) {
+        int c = (int)((i / L) % (unsigned long long)C);
+        float a = log_params ? expf(alpha[c]) : alpha[c];
+        float b = log_params ? expf(beta[c]) : beta[c];
+        float xv = ldf(x, xkind, i);
+        float sn = sinf(xv * a);
+        stf(out, okind, i, xv + (1.0f / (b + 1e-9f)) * sn * sn);
+    }
+}
 "#;
+
 
 fn resolve_nvrtc_arch(dev: &candle_core::CudaDevice) -> Result<(String, i32)> {
     if let Ok(ov) = std::env::var("H3_CUDA_ARCH") {
@@ -3103,6 +3802,11 @@ pub fn qk_norm_rope_strided(
     rot: usize,
     out: DType,
 ) -> Result<Tensor> {
+    if !x.device().is_cuda() {
+        return cpu_kernels::qk_norm_rope_strided(
+            x, col_off, head_stride, heads, head_dim, norm, table, rot, out,
+        );
+    }
     let (_, width) = x.dims2()?;
     if x.stride()[1] != 1 || x.stride()[0] != width {
         candle_core::bail!("qk_norm_rope expects a row-contiguous 2-D input");
@@ -4168,40 +4872,12 @@ pub fn mmq_q5_k(x: &Tensor, raw_w: &Tensor, out_features: usize, in_features: us
     Ok(y)
 }
 
+pub fn mmq_q4_k_with_dtype(x: &Tensor, raw_w: &Tensor, out_features: usize, in_features: usize, out_dtype: DType) -> Result<Tensor> {
+    mmq_q4k_q6k_dp4a(x, raw_w, crate::weights::GgmlType::Q4K, out_features, in_features, out_dtype)
+}
+
 pub fn mmq_q4_k(x: &Tensor, raw_w: &Tensor, out_features: usize, in_features: usize) -> Result<Tensor> {
-    let dev = x.device();
-    let cuda_dev = match dev {
-        candle_core::Device::Cuda(c) => c,
-        _ => candle_core::bail!("mmq_q4_k: raw tensor must be on CUDA device"),
-    };
-    let (m, k) = x.dims2()?;
-    if k != in_features {
-        candle_core::bail!("mmq_q4_k: in_features mismatch: expected {}, got {}", in_features, k);
-    }
-    let y = Tensor::zeros((m, out_features), DType::BF16, dev)?;
-
-    let xp = tensor_dev_ptr(x)?;
-    let wp = tensor_dev_ptr(raw_w)?;
-    let yp = tensor_dev_ptr(&y)?;
-
-    let func = cuda_dev.get_or_load_custom_func("mmq_q4_k_direct", MODULE, ptx_for(cuda_dev)?)?;
-    let (mi, ni, ki) = (m as i32, out_features as i32, in_features as i32);
-    let mut bld = func.builder();
-    bld.arg(&xp).arg(&wp).arg(&yp).arg(&mi).arg(&ni).arg(&ki);
-
-    let block_dim = 128u32;
-    let grid_x = (out_features as u32).div_ceil(block_dim);
-    let grid_y = m as u32;
-
-    unsafe {
-        bld.launch(LaunchConfig {
-            grid_dim: (grid_x, grid_y, 1),
-            block_dim: (block_dim, 1, 1),
-            shared_mem_bytes: 0,
-        })
-    }.w()?;
-
-    Ok(y)
+    mmq_q4k_q6k_dp4a(x, raw_w, crate::weights::GgmlType::Q4K, out_features, in_features, DType::BF16)
 }
 
 pub fn mmq_q8_0(x: &Tensor, raw_w: &Tensor, out_features: usize, in_features: usize) -> Result<Tensor> {
@@ -4243,40 +4919,12 @@ pub fn mmq_q8_0(x: &Tensor, raw_w: &Tensor, out_features: usize, in_features: us
 
 
 
+pub fn mmq_q6_k_with_dtype(x: &Tensor, raw_w: &Tensor, out_features: usize, in_features: usize, out_dtype: DType) -> Result<Tensor> {
+    mmq_q4k_q6k_dp4a(x, raw_w, crate::weights::GgmlType::Q6K, out_features, in_features, out_dtype)
+}
+
 pub fn mmq_q6_k(x: &Tensor, raw_w: &Tensor, out_features: usize, in_features: usize) -> Result<Tensor> {
-    let dev = x.device();
-    let cuda_dev = match dev {
-        candle_core::Device::Cuda(c) => c,
-        _ => candle_core::bail!("mmq_q6_k: raw tensor must be on CUDA device"),
-    };
-    let (m, k) = x.dims2()?;
-    if k != in_features {
-        candle_core::bail!("mmq_q6_k: in_features mismatch: expected {}, got {}", in_features, k);
-    }
-    let y = Tensor::zeros((m, out_features), DType::BF16, dev)?;
-
-    let xp = tensor_dev_ptr(x)?;
-    let wp = tensor_dev_ptr(raw_w)?;
-    let yp = tensor_dev_ptr(&y)?;
-
-    let func = cuda_dev.get_or_load_custom_func("mmq_q6_k_direct", MODULE, ptx_for(cuda_dev)?)?;
-    let (mi, ni, ki) = (m as i32, out_features as i32, in_features as i32);
-    let mut bld = func.builder();
-    bld.arg(&xp).arg(&wp).arg(&yp).arg(&mi).arg(&ni).arg(&ki);
-
-    let block_dim = 128u32;
-    let grid_x = (out_features as u32).div_ceil(block_dim);
-    let grid_y = m as u32;
-
-    unsafe {
-        bld.launch(LaunchConfig {
-            grid_dim: (grid_x, grid_y, 1),
-            block_dim: (block_dim, 1, 1),
-            shared_mem_bytes: 0,
-        })
-    }.w()?;
-
-    Ok(y)
+    mmq_q4k_q6k_dp4a(x, raw_w, crate::weights::GgmlType::Q6K, out_features, in_features, DType::BF16)
 }
 
 pub fn mmq_q4_0(x: &Tensor, raw_w: &Tensor, out_features: usize, in_features: usize) -> Result<Tensor> {
@@ -4488,7 +5136,7 @@ pub fn online_softmax_update_f32(
 /// Eliminates intermediate PV allocation and elementwise `+` traffic in chunked online-LSE attention.
 #[inline]
 fn use_dp4a_gemm(cc: i32) -> bool {
-    (61..75).contains(&cc)
+    (61..80).contains(&cc)
 }
 
 /// Bind a thread-local cuBLAS handle to `dev`'s active CUDA stream without recreating handles per GEMM.
@@ -5390,6 +6038,318 @@ impl CustomOp2 for MmqGgufF32 {
 
 /// Fused __dp4a native MMQ matmul (`x [M, K] F32` @ `raw_w [N, K]` quantized GGUF) -> `[M, N] F32`.
 /// Supported on sm_61+ (Pascal __dp4a) through Ampere without intermediate F32 weight dequantization.
+pub fn mmq_q4k_q6k_dp4a(
+    x: &Tensor,
+    raw_w: &Tensor,
+    gtype: crate::weights::GgmlType,
+    out_features: usize,
+    in_features: usize,
+    out_dtype: DType,
+) -> Result<Tensor> {
+    use crate::weights::GgmlType;
+    use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+    if !matches!(gtype, GgmlType::Q4K | GgmlType::Q6K) {
+        candle_core::bail!("mmq_q4k_q6k_dp4a: only Q4K and Q6K supported, got {:?}", gtype);
+    }
+    let dev = x.device();
+    let cuda_dev = match dev {
+        candle_core::Device::Cuda(c) => c,
+        _ => candle_core::bail!("mmq_q4k_q6k_dp4a: CUDA required"),
+    };
+    let (m, k) = x.dims2()?;
+    if k != in_features {
+        candle_core::bail!("mmq_q4k_q6k_dp4a: K mismatch expected {in_features}, got {k}");
+    }
+    if in_features % 256 != 0 {
+        candle_core::bail!("mmq_q4k_q6k_dp4a: K={in_features} must be divisible by 256");
+    }
+    let expected_bytes = (out_features * (in_features / 256)) * gtype.block_bytes();
+    if raw_w.elem_count() != expected_bytes {
+        candle_core::bail!("mmq_q4k_q6k_dp4a: raw_w size {} != expected {}", raw_w.elem_count(), expected_bytes);
+    }
+    let y = Tensor::zeros((m, out_features), out_dtype, dev)?;
+    if m == 0 || out_features == 0 {
+        return Ok(y);
+    }
+    let xc = x.contiguous()?;
+    let rw = raw_w.contiguous()?;
+    let x_kind = kind_of(xc.dtype())?;
+    let y_kind = kind_of(out_dtype)?;
+    let ptx = ptx_for(cuda_dev)?;
+
+    let total_blocks = m * (k / 32);
+    let xq = unsafe { cuda_dev.alloc::<u8>(total_blocks * 32)? };
+    let xds = unsafe { cuda_dev.alloc::<f32>(total_blocks * 2)? };
+    let stream = cuda_dev.cuda_stream();
+    let xp = tensor_dev_ptr(&xc)?;
+    let wp = tensor_dev_ptr(&rw)?;
+    let yp = tensor_dev_ptr(&y)?;
+    let (xq_p, _g_xq) = xq.device_ptr(&stream);
+    let (xds_p, _g_xds) = xds.device_ptr(&stream);
+
+    let f_q = cuda_dev.get_or_load_custom_func("quantize_q8_1_any", MODULE, ptx)?;
+    let tb_i = total_blocks as i32;
+    let mut bq = f_q.builder();
+    bq.arg(&xp).arg(&x_kind).arg(&xq_p).arg(&xds_p).arg(&tb_i);
+    unsafe {
+        bq.launch(LaunchConfig {
+            grid_dim: ((total_blocks as u32).div_ceil(8), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        })
+    }.w()?;
+
+    let use_bn128 = m > 64 && out_features >= 2048;
+    let kname = match (gtype, use_bn128) {
+        (GgmlType::Q4K, true)  => "gemm_q4_k_dp4a_bn128",
+        (GgmlType::Q4K, false) => "gemm_q4_k_dp4a_bn64",
+        (GgmlType::Q6K, true)  => "gemm_q6_k_dp4a_bn128",
+        (GgmlType::Q6K, false) => "gemm_q6_k_dp4a_bn64",
+        _ => unreachable!(),
+    };
+    let bn = if use_bn128 { 128u32 } else { 64u32 };
+    let f_g = cuda_dev.get_or_load_custom_func(kname, MODULE, ptx)?;
+    let (mi, ni, ki) = (m as i32, out_features as i32, in_features as i32);
+    let mut bg = f_g.builder();
+    bg.arg(&xq_p).arg(&xds_p).arg(&wp).arg(&yp).arg(&y_kind).arg(&mi).arg(&ni).arg(&ki);
+    unsafe {
+        bg.launch(LaunchConfig {
+            grid_dim: ((out_features as u32).div_ceil(bn), (m as u32).div_ceil(64), 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        })
+    }.w()?;
+    drop(_g_xq);
+    drop(_g_xds);
+    Ok(y)
+}
+
+pub fn rope_ltx25(x: &Tensor, cos_t: &Tensor, sin_t: &Tensor, split_pe: bool) -> Result<Tensor> {
+    let dims = x.dims().to_vec();
+    if dims.len() < 3 {
+        candle_core::bail!("rope_ltx25 expects >=3D [..., S, H, D], got {:?}", dims);
+    }
+    let d = dims[dims.len() - 1];
+    let h = dims[dims.len() - 2];
+    let half = d / 2;
+    let total_rows = x.elem_count() / (h * d);
+    let xc = x.contiguous()?;
+    let cc = cos_t.to_dtype(DType::F32)?.contiguous()?;
+    let sc = sin_t.to_dtype(DType::F32)?.contiguous()?;
+    let c_dims = cc.dims();
+    if c_dims.len() < 3 || c_dims[c_dims.len() - 1] != half {
+        candle_core::bail!("rope_ltx25 cos shape {:?} mismatch with D/2={half}", c_dims);
+    }
+    let cos_heads = c_dims[c_dims.len() - 2];
+    if cos_heads != 1 && cos_heads != h {
+        candle_core::bail!("rope_ltx25 cos_heads={cos_heads} expected 1 or {h}");
+    }
+    if xc.device().is_cuda() {
+        let cuda_dev = match xc.device() {
+            candle_core::Device::Cuda(c) => c,
+            _ => unreachable!(),
+        };
+        let out = Tensor::zeros(dims.as_slice(), xc.dtype(), xc.device())?;
+        let total_pairs = (total_rows * h * half) as u64;
+        if total_pairs == 0 { return Ok(out); }
+        let func = cuda_dev.get_or_load_custom_func("rope_ltx25", MODULE, ptx_for(cuda_dev)?)?;
+        let xp = tensor_dev_ptr(&xc)?;
+        let cp = tensor_dev_ptr(&cc)?;
+        let sp = tensor_dev_ptr(&sc)?;
+        let op = tensor_dev_ptr(&out)?;
+        let xkind = kind_of(xc.dtype())?;
+        let okind = xkind;
+        let (hi, di, chi, spi) = (h as i32, d as i32, cos_heads as i32, if split_pe { 1i32 } else { 0i32 });
+        let mut bld = func.builder();
+        bld.arg(&xp).arg(&xkind).arg(&cp).arg(&sp).arg(&op).arg(&okind)
+           .arg(&total_pairs).arg(&hi).arg(&di).arg(&chi).arg(&spi);
+        unsafe { bld.launch(grid_for(total_pairs as usize)) }.w()?;
+        return Ok(out);
+    }
+    let orig_dt = xc.dtype();
+    let xf = xc.to_dtype(DType::F32)?.reshape((total_rows, h, d))?;
+    let cf = cc.reshape((total_rows, cos_heads, half))?.broadcast_as((total_rows, h, half))?;
+    let sf = sc.reshape((total_rows, cos_heads, half))?.broadcast_as((total_rows, h, half))?;
+    let out = if split_pe {
+        let x0 = xf.narrow(2, 0, half)?;
+        let x1 = xf.narrow(2, half, half)?;
+        let y0 = ((&x0 * &cf)? - (&x1 * &sf)?)?;
+        let y1 = ((&x0 * &sf)? + (&x1 * &cf)?)?;
+        Tensor::cat(&[y0, y1], 2)?
+    } else {
+        let xr = xf.reshape((total_rows, h, half, 2))?;
+        let x0 = xr.narrow(3, 0, 1)?.squeeze(3)?;
+        let x1 = xr.narrow(3, 1, 1)?.squeeze(3)?;
+        let y0 = ((&x0 * &cf)? - (&x1 * &sf)?)?.unsqueeze(3)?;
+        let y1 = ((&x0 * &sf)? + (&x1 * &cf)?)?.unsqueeze(3)?;
+        Tensor::cat(&[y0, y1], 3)?.reshape((total_rows, h, d))?
+    };
+    out.reshape(dims)?.to_dtype(orig_dt)
+}
+
+pub fn na3d_fwd(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    kernel: (usize, usize, usize),
+    causal: (bool, bool, bool),
+    scale: f32,
+) -> Result<Tensor> {
+    let qd = q.dims();
+    if qd.len() != 6 || k.dims() != qd || v.dims() != qd {
+        candle_core::bail!("na3d_fwd expects 6D matching [B,T,H,W,NH,D], got q={:?} k={:?} v={:?}", qd, k.dims(), v.dims());
+    }
+    let (b, t, h, w, nh, d) = (qd[0], qd[1], qd[2], qd[3], qd[4], qd[5]);
+    if q.device().is_cuda() && d <= 128 {
+        let cuda_dev = match q.device() {
+            candle_core::Device::Cuda(c) => c,
+            _ => unreachable!(),
+        };
+        let qc = q.contiguous()?;
+        let kc = k.contiguous()?;
+        let vc = v.contiguous()?;
+        let dt = qc.dtype();
+        let kind = kind_of(dt)?;
+        let out = Tensor::zeros((b, t, h, w, nh, d), dt, qc.device())?;
+        let total_q = b * t * h * w * nh;
+        if total_q == 0 { return Ok(out); }
+        let func = cuda_dev.get_or_load_custom_func("na3d_fwd", MODULE, ptx_for(cuda_dev)?)?;
+        let (qp, kp_d, vp, op) = (tensor_dev_ptr(&qc)?, tensor_dev_ptr(&kc)?, tensor_dev_ptr(&vc)?, tensor_dev_ptr(&out)?);
+        let cm = (if causal.0 { 1i32 } else { 0 }) | (if causal.1 { 2 } else { 0 }) | (if causal.2 { 4 } else { 0 });
+        let (bi, ti, hi, wi, nhi, di) = (b as i32, t as i32, h as i32, w as i32, nh as i32, d as i32);
+        let (kti, khi, kwi) = (kernel.0 as i32, kernel.1 as i32, kernel.2 as i32);
+        let mut bld = func.builder();
+        bld.arg(&qp).arg(&kp_d).arg(&vp).arg(&kind).arg(&op).arg(&kind)
+           .arg(&bi).arg(&ti).arg(&hi).arg(&wi).arg(&nhi).arg(&di)
+           .arg(&kti).arg(&khi).arg(&kwi).arg(&cm).arg(&scale);
+        let grid_x = total_q.div_ceil(8) as u32;
+        unsafe {
+            bld.launch(LaunchConfig { grid_dim: (grid_x, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+        }.w()?;
+        return Ok(out);
+    }
+    let orig_dt = q.dtype();
+    let qv = q.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+    let kv = k.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+    let vv = v.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+    let mut ov = vec![0.0f32; qv.len()];
+    let axis_bounds = |pos: usize, len: usize, kw: usize, c: bool| -> (usize, usize) {
+        if c {
+            (pos.saturating_add(1).saturating_sub(kw), pos + 1)
+        } else {
+            let ke = kw.min(len);
+            let lo = len - ke;
+            let s = pos.saturating_sub(ke / 2).min(lo);
+            (s, s + ke)
+        }
+    };
+    let stride_w = nh * d;
+    let stride_h = w * stride_w;
+    let stride_t = h * stride_h;
+    let stride_b = t * stride_t;
+    let max_win = kernel.0 * kernel.1 * kernel.2;
+    let mut scores = Vec::with_capacity(max_win);
+    let mut coords = Vec::with_capacity(max_win);
+    for bi in 0..b {
+        for tq in 0..t {
+            let (ts, te) = axis_bounds(tq, t, kernel.0, causal.0);
+            for hq in 0..h {
+                let (hs, he) = axis_bounds(hq, h, kernel.1, causal.1);
+                for wq in 0..w {
+                    let (ws, we) = axis_bounds(wq, w, kernel.2, causal.2);
+                    for head in 0..nh {
+                        let qoff = bi * stride_b + tq * stride_t + hq * stride_h + wq * stride_w + head * d;
+                        let qsl = &qv[qoff..qoff + d];
+                        scores.clear();
+                        coords.clear();
+                        let mut mx = f32::NEG_INFINITY;
+                        for it in ts..te {
+                            for ih in hs..he {
+                                for iw in ws..we {
+                                    let koff = bi * stride_b + it * stride_t + ih * stride_h + iw * stride_w + head * d;
+                                    let ksl = &kv[koff..koff + d];
+                                    let mut dot = 0.0f32;
+                                    for i in 0..d { dot += qsl[i] * ksl[i]; }
+                                    let s = dot * scale;
+                                    if s > mx { mx = s; }
+                                    scores.push(s);
+                                    coords.push(koff);
+                                }
+                            }
+                        }
+                        let mut sum = 0.0f32;
+                        for s in &mut scores {
+                            *s = (*s - mx).exp();
+                            sum += *s;
+                        }
+                        let inv = 1.0f32 / sum.max(1e-38f32);
+                        let osl = &mut ov[qoff..qoff + d];
+                        for (&p, &koff) in scores.iter().zip(coords.iter()) {
+                            let w_p = p * inv;
+                            let vsl = &vv[koff..koff + d];
+                            for i in 0..d { osl[i] += w_p * vsl[i]; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Tensor::from_vec(ov, (b, t, h, w, nh, d), q.device())?.to_dtype(orig_dt)
+}
+
+pub fn snake_beta(x: &Tensor, alpha: &Tensor, beta: &Tensor, log_params: bool) -> Result<Tensor> {
+    let (b, c, l) = x.dims3()?;
+    let xc = x.contiguous()?;
+    let ac = alpha.to_dtype(DType::F32)?.reshape((c,))?.contiguous()?;
+    let bc = beta.to_dtype(DType::F32)?.reshape((c,))?.contiguous()?;
+    if xc.device().is_cuda() {
+        let cuda_dev = match xc.device() {
+            candle_core::Device::Cuda(cdev) => cdev,
+            _ => unreachable!(),
+        };
+        let dt = xc.dtype();
+        let out = Tensor::zeros((b, c, l), dt, xc.device())?;
+        let total = (b * c * l) as u64;
+        if total == 0 { return Ok(out); }
+        let func = cuda_dev.get_or_load_custom_func("snake_beta", MODULE, ptx_for(cuda_dev)?)?;
+        let (xp, ap, bp, op) = (tensor_dev_ptr(&xc)?, tensor_dev_ptr(&ac)?, tensor_dev_ptr(&bc)?, tensor_dev_ptr(&out)?);
+        let xkind = kind_of(dt)?;
+        let (ci, l_u64, log_i) = (c as i32, l as u64, if log_params { 1i32 } else { 0 });
+        let mut bld = func.builder();
+        bld.arg(&xp).arg(&xkind).arg(&ap).arg(&bp).arg(&op).arg(&xkind)
+           .arg(&log_i).arg(&total).arg(&ci).arg(&l_u64);
+        unsafe { bld.launch(grid_for(total as usize)) }.w()?;
+        return Ok(out);
+    }
+    let dt = xc.dtype();
+    let xf = xc.to_dtype(DType::F32)?;
+    let a = if log_params { ac.exp()? } else { ac }.reshape((1, c, 1))?;
+    let bt = if log_params { bc.exp()? } else { bc }.reshape((1, c, 1))?;
+    let inv_b = (bt + 1e-9f64)?.recip()?;
+    let s = xf.broadcast_mul(&a)?.sin()?;
+    let s2 = (&s * &s)?;
+    (&xf + &s2.broadcast_mul(&inv_b)?)?.to_dtype(dt)
+}
+
+pub fn mmq_dp4a_q4k_q6k_stats(dev: &candle_core::CudaDevice) -> Result<Vec<(&'static str, i32, i32)>> {
+    let ptx = ptx_for(dev)?;
+    let mut out = Vec::new();
+    for name in [
+        "quantize_q8_1_any",
+        "gemm_q4_k_dp4a_bn64",
+        "gemm_q4_k_dp4a_bn128",
+        "gemm_q6_k_dp4a_bn64",
+        "gemm_q6_k_dp4a_bn128",
+        "rope_ltx25",
+        "na3d_fwd",
+        "snake_beta",
+    ] {
+        let f = dev.get_or_load_custom_func(name, MODULE, ptx)?;
+        out.push((name, f.num_regs().w()?, f.local_size_bytes().w()?));
+    }
+    Ok(out)
+}
+
 pub fn mmq_gguf_f32(
     x: &Tensor,
     raw_w: &Tensor,
@@ -5397,6 +6357,9 @@ pub fn mmq_gguf_f32(
     out_features: usize,
     in_features: usize,
 ) -> Result<Tensor> {
+    if matches!(gtype, crate::weights::GgmlType::Q4K | crate::weights::GgmlType::Q6K) && in_features % 256 == 0 {
+        return mmq_q4k_q6k_dp4a(x, raw_w, gtype, out_features, in_features, DType::F32);
+    }
     let x_f32 = if x.dtype() == DType::F32 {
         x.contiguous()?
     } else {
@@ -5450,6 +6413,9 @@ mod mmq_tests {
                 GgmlType::Q4K => {
                     raw[off] = 0x1e; raw[off + 1] = 0x25;
                     raw[off + 2] = 0xab; raw[off + 3] = 0x21;
+                }
+                GgmlType::Q6K => {
+                    raw[off + 208] = 0x1e; raw[off + 209] = 0x25;
                 }
                 GgmlType::Q8_0 => {
                     raw[off] = 0x1e; raw[off + 1] = 0x25;
@@ -5582,6 +6548,102 @@ mod mmq_tests {
                 "[mmq bench {:?} M={} K={} N={}] dequant+cublas={:.2}ms mmq_dp4a={:.2}ms speedup={:.2}x",
                 gtype, m, k, n, cublas_ms, mmq_ms, cublas_ms / mmq_ms
             );
+        }
+
+        let cuda_dev = match &dev {
+            candle_core::Device::Cuda(c) => c,
+            _ => unreachable!(),
+        };
+        for (kname, regs, local_b) in mmq_dp4a_q4k_q6k_stats(cuda_dev)? {
+            println!("[kernel stats {}] regs={} local_bytes={}", kname, regs, local_b);
+            if kname != "snake_beta" {
+                assert_eq!(local_b, 0, "register spill detected in {} (local_bytes={})", kname, local_b);
+            }
+        }
+
+        for &(gtype, m, k, n) in &[
+            (GgmlType::Q4K, 128usize, 4096usize, 4096usize),
+            (GgmlType::Q6K, 128usize, 4096usize, 4096usize),
+            (GgmlType::Q4K, 32usize,  4096usize, 2048usize),
+            (GgmlType::Q6K, 32usize,  4096usize, 2048usize),
+        ] {
+            let rw = make_raw_quant(gtype, n, k, &dev)?;
+            let x = Tensor::randn(0f32, 0.8f32, (m, k), &dev)?;
+            let w_ref = dequant_gguf(&rw, gtype, n, k, DType::F32)?;
+            let y_ref = x.matmul(&w_ref.t()?)?;
+            let y_mmq = mmq_gguf_f32(&x, &rw, gtype, n, k)?;
+            let x_bf = x.to_dtype(DType::BF16)?;
+            let y_bf = mmq_q4k_q6k_dp4a(&x_bf, &rw, gtype, n, k, DType::BF16)?.to_dtype(DType::F32)?;
+            dev.synchronize()?;
+            let ref_v = y_ref.flatten_all()?.to_vec1::<f32>()?;
+            let (cos_f, l2_f, nan_f) = metrics(&y_mmq.flatten_all()?.to_vec1::<f32>()?, &ref_v);
+            let (cos_b, l2_b, nan_b) = metrics(&y_bf.flatten_all()?.to_vec1::<f32>()?, &ref_v);
+            println!("[ltx25 dp4a parity {:?} {}x{}x{}] f32: cos={:.8} l2={:.4}% | bf16: cos={:.8} l2={:.4}%",
+                gtype, m, k, n, cos_f, l2_f * 100.0, cos_b, l2_b * 100.0);
+            assert_eq!(nan_f + nan_b, 0);
+            assert!(cos_f >= 0.9997, "cos_f too low for {:?}: {}", gtype, cos_f);
+            assert!(cos_b >= 0.9995, "cos_b too low for {:?}: {}", gtype, cos_b);
+        }
+
+        for (gtype, m, k, n) in [
+            (GgmlType::Q4K, 1024usize, 4096usize, 4096usize),
+            (GgmlType::Q4K, 1024usize, 4096usize, 12288usize),
+            (GgmlType::Q6K, 1024usize, 4096usize, 4096usize),
+        ] {
+            let rw = make_raw_quant(gtype, n, k, &dev)?;
+            let x = Tensor::randn(0f32, 0.8f32, (m, k), &dev)?;
+            let w0 = dequant_gguf(&rw, gtype, n, k, DType::F32)?;
+            let _ = x.matmul(&w0.t()?)?;
+            let _ = mmq_gguf_f32(&x, &rw, gtype, n, k)?;
+            dev.synchronize()?;
+            let iters = 5usize;
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                let w = dequant_gguf(&rw, gtype, n, k, DType::F32)?;
+                let _ = x.matmul(&w.t()?)?;
+            }
+            dev.synchronize()?;
+            let cublas_ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                let _ = mmq_gguf_f32(&x, &rw, gtype, n, k)?;
+            }
+            dev.synchronize()?;
+            let dp4a_ms = t1.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+            let tops = (2.0 * (m as f64) * (n as f64) * (k as f64)) / (dp4a_ms * 1e9);
+            println!("[ltx25 dp4a bench {:?} M={} K={} N={}] dequant+cublas={:.2}ms dp4a={:.2}ms ({:.2} TOPS, speedup={:.2}x)",
+                gtype, m, k, n, cublas_ms, dp4a_ms, tops, cublas_ms / dp4a_ms);
+        }
+
+        {
+            let q = Tensor::randn(0f32, 0.7f32, (1usize, 3usize, 6usize, 8usize, 4usize, 64usize), &dev)?;
+            let k = Tensor::randn(0f32, 0.7f32, (1usize, 3usize, 6usize, 8usize, 4usize, 64usize), &dev)?;
+            let v = Tensor::randn(0f32, 0.7f32, (1usize, 3usize, 6usize, 8usize, 4usize, 64usize), &dev)?;
+            let out_gpu = na3d_fwd(&q, &k, &v, (3, 7, 7), (false, false, false), 1.0f32 / 8.0f32)?;
+            let out_cpu = na3d_fwd(&q.to_device(&candle_core::Device::Cpu)?, &k.to_device(&candle_core::Device::Cpu)?, &v.to_device(&candle_core::Device::Cpu)?, (3, 7, 7), (false, false, false), 1.0f32 / 8.0f32)?;
+            let (c_na, l2_na, nan_na) = metrics(&out_gpu.flatten_all()?.to_vec1::<f32>()?, &out_cpu.flatten_all()?.to_vec1::<f32>()?);
+            println!("[na3d parity] cos={:.8} rel_L2={:.4}% nans={}", c_na, l2_na * 100.0, nan_na);
+            assert!(nan_na == 0 && c_na >= 0.99999);
+
+            let rx = Tensor::randn(0f32, 1.0f32, (2usize, 16usize, 32usize, 128usize), &dev)?;
+            let rc = Tensor::randn(0f32, 0.5f32, (2usize, 16usize, 32usize, 64usize), &dev)?;
+            let rs = Tensor::randn(0f32, 0.5f32, (2usize, 16usize, 32usize, 64usize), &dev)?;
+            for split_pe in [true, false] {
+                let rg = rope_ltx25(&rx, &rc, &rs, split_pe)?;
+                let rcpu = rope_ltx25(&rx.to_device(&candle_core::Device::Cpu)?, &rc.to_device(&candle_core::Device::Cpu)?, &rs.to_device(&candle_core::Device::Cpu)?, split_pe)?;
+                let (cr, l2r, nanr) = metrics(&rg.flatten_all()?.to_vec1::<f32>()?, &rcpu.flatten_all()?.to_vec1::<f32>()?);
+                println!("[rope_ltx25 split={}] cos={:.8} rel_L2={:.6}%", split_pe, cr, l2r * 100.0);
+                assert!(nanr == 0 && cr >= 0.999999);
+            }
+
+            let sx = Tensor::randn(0f32, 1.0f32, (1usize, 16usize, 256usize), &dev)?;
+            let sa = Tensor::randn(0f32, 0.3f32, (16usize,), &dev)?;
+            let sb = Tensor::randn(0f32, 0.3f32, (16usize,), &dev)?;
+            let sg = snake_beta(&sx, &sa, &sb, true)?;
+            let sc = snake_beta(&sx.to_device(&candle_core::Device::Cpu)?, &sa.to_device(&candle_core::Device::Cpu)?, &sb.to_device(&candle_core::Device::Cpu)?, true)?;
+            let (cs_b, l2s, nans_b) = metrics(&sg.flatten_all()?.to_vec1::<f32>()?, &sc.flatten_all()?.to_vec1::<f32>()?);
+            println!("[snake_beta parity] cos={:.8} rel_L2={:.6}%", cs_b, l2s * 100.0);
+            assert!(nans_b == 0 && cs_b >= 0.999999);
         }
         Ok(())
     }

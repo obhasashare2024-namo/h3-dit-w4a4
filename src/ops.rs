@@ -818,6 +818,10 @@ mod tests {
 
     #[test]
     fn test_g5_2d_online_softmax_parity() -> Result<()> {
+        #[cfg(feature = "cuda")]
+        let _guard = CUDA_ENV_LOCK.lock().unwrap();
+        let prev_dp4a = std::env::var("H3_ATTN_DP4A").ok();
+        std::env::set_var("H3_ATTN_DP4A", "0");
         let scale = 1.0 / (16.0f32).sqrt();
         for (tag, dev) in test_devices() {
             for &(sq, sk, causal) in &[(300usize, 1100usize, false), (270, 270, true), (128, 300, true), (320, 200, true)] {
@@ -839,11 +843,16 @@ mod tests {
             let lsev = lse_empty.flatten_all()?.to_vec1::<f32>()?;
             assert!(lsev.iter().all(|&x| x == f32::NEG_INFINITY), "[{tag}] fully-masked window expected -inf LSE");
         }
+        match prev_dp4a { Some(v) => std::env::set_var("H3_ATTN_DP4A", v), None => std::env::remove_var("H3_ATTN_DP4A") }
         Ok(())
     }
 
     #[test]
     fn test_g7_def107_anchor_boundaries() -> Result<()> {
+        #[cfg(feature = "cuda")]
+        let _guard = CUDA_ENV_LOCK.lock().unwrap();
+        let prev_dp4a = std::env::var("H3_ATTN_DP4A").ok();
+        std::env::set_var("H3_ATTN_DP4A", "0");
         let scale = 1.0 / (16.0f32).sqrt();
         for (tag, dev) in test_devices() {
             for &(sq, sk, p_global, window, causal) in &[
@@ -861,6 +870,7 @@ mod tests {
                 assert!(err < 1e-4 && cos > 0.999999, "[{tag}] DEF-107 mismatch (sq={sq}, sk={sk}, p={p_global}, causal={causal}): err={err}, cos={cos}");
             }
         }
+        match prev_dp4a { Some(v) => std::env::set_var("H3_ATTN_DP4A", v), None => std::env::remove_var("H3_ATTN_DP4A") }
         Ok(())
     }
 

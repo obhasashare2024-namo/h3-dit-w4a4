@@ -460,3 +460,151 @@ pub fn flash_attn_dp4a_d128_lse(
 ) -> Result<(Tensor, Tensor)> {
     candle_core::bail!("flash_attn_dp4a_d128_lse requires cuda")
 }
+
+pub fn rope_ltx25(x: &Tensor, cos_t: &Tensor, sin_t: &Tensor, split_pe: bool) -> Result<Tensor> {
+    let dims = x.dims().to_vec();
+    if dims.len() < 3 {
+        candle_core::bail!("rope_ltx25 expects >=3D [..., S, H, D], got {:?}", dims);
+    }
+    let d = dims[dims.len() - 1];
+    let h = dims[dims.len() - 2];
+    let half = d / 2;
+    let total_rows = x.elem_count() / (h * d);
+    let xc = x.contiguous()?;
+    let cc = cos_t.to_dtype(DType::F32)?.contiguous()?;
+    let sc = sin_t.to_dtype(DType::F32)?.contiguous()?;
+    let c_dims = cc.dims();
+    if c_dims.len() < 3 || c_dims[c_dims.len() - 1] != half {
+        candle_core::bail!("rope_ltx25 cos shape {:?} mismatch with D/2={half}", c_dims);
+    }
+    let cos_heads = c_dims[c_dims.len() - 2];
+    if cos_heads != 1 && cos_heads != h {
+        candle_core::bail!("rope_ltx25 cos_heads={cos_heads} expected 1 or {h}");
+    }
+    let orig_dt = xc.dtype();
+    let xf = xc.to_dtype(DType::F32)?.reshape((total_rows, h, d))?;
+    let cf = cc.reshape((total_rows, cos_heads, half))?.broadcast_as((total_rows, h, half))?;
+    let sf = sc.reshape((total_rows, cos_heads, half))?.broadcast_as((total_rows, h, half))?;
+    let out = if split_pe {
+        let x0 = xf.narrow(2, 0, half)?;
+        let x1 = xf.narrow(2, half, half)?;
+        let y0 = ((&x0 * &cf)? - (&x1 * &sf)?)?;
+        let y1 = ((&x0 * &sf)? + (&x1 * &cf)?)?;
+        Tensor::cat(&[y0, y1], 2)?
+    } else {
+        let xr = xf.reshape((total_rows, h, half, 2))?;
+        let x0 = xr.narrow(3, 0, 1)?.squeeze(3)?;
+        let x1 = xr.narrow(3, 1, 1)?.squeeze(3)?;
+        let y0 = ((&x0 * &cf)? - (&x1 * &sf)?)?.unsqueeze(3)?;
+        let y1 = ((&x0 * &sf)? + (&x1 * &cf)?)?.unsqueeze(3)?;
+        Tensor::cat(&[y0, y1], 3)?.reshape((total_rows, h, d))?
+    };
+    out.reshape(dims)?.to_dtype(orig_dt)
+}
+
+pub fn na3d_fwd(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    kernel: (usize, usize, usize),
+    causal: (bool, bool, bool),
+    scale: f32,
+) -> Result<Tensor> {
+    let qd = q.dims();
+    if qd.len() != 6 || k.dims() != qd || v.dims() != qd {
+        candle_core::bail!("na3d_fwd expects 6D matching [B,T,H,W,NH,D], got q={:?} k={:?} v={:?}", qd, k.dims(), v.dims());
+    }
+    let (b, t, h, w, nh, d) = (qd[0], qd[1], qd[2], qd[3], qd[4], qd[5]);
+    let orig_dt = q.dtype();
+    let qv = q.to_device(&Device::Cpu)?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+    let kv = k.to_device(&Device::Cpu)?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+    let vv = v.to_device(&Device::Cpu)?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+    let mut ov = vec![0.0f32; qv.len()];
+    let axis_bounds = |pos: usize, len: usize, kw: usize, c: bool| -> (usize, usize) {
+        if c {
+            (pos.saturating_add(1).saturating_sub(kw), pos + 1)
+        } else {
+            let ke = kw.min(len);
+            let lo = len - ke;
+            let s = pos.saturating_sub(ke / 2).min(lo);
+            (s, s + ke)
+        }
+    };
+    let stride_w = nh * d;
+    let stride_h = w * stride_w;
+    let stride_t = h * stride_h;
+    let stride_b = t * stride_t;
+    let max_win = kernel.0 * kernel.1 * kernel.2;
+    let mut scores = Vec::with_capacity(max_win);
+    let mut coords = Vec::with_capacity(max_win);
+    for bi in 0..b {
+        for tq in 0..t {
+            let (ts, te) = axis_bounds(tq, t, kernel.0, causal.0);
+            for hq in 0..h {
+                let (hs, he) = axis_bounds(hq, h, kernel.1, causal.1);
+                for wq in 0..w {
+                    let (ws, we) = axis_bounds(wq, w, kernel.2, causal.2);
+                    for head in 0..nh {
+                        let qoff = bi * stride_b + tq * stride_t + hq * stride_h + wq * stride_w + head * d;
+                        let qsl = &qv[qoff..qoff + d];
+                        scores.clear();
+                        coords.clear();
+                        let mut mx = f32::NEG_INFINITY;
+                        for it in ts..te {
+                            for ih in hs..he {
+                                for iw in ws..we {
+                                    let koff = bi * stride_b + it * stride_t + ih * stride_h + iw * stride_w + head * d;
+                                    let ksl = &kv[koff..koff + d];
+                                    let mut dot = 0.0f32;
+                                    for i in 0..d { dot += qsl[i] * ksl[i]; }
+                                    let s = dot * scale;
+                                    if s > mx { mx = s; }
+                                    scores.push(s);
+                                    coords.push(koff);
+                                }
+                            }
+                        }
+                        let mut sum = 0.0f32;
+                        for s in &mut scores {
+                            *s = (*s - mx).exp();
+                            sum += *s;
+                        }
+                        let inv = 1.0f32 / sum.max(1e-38f32);
+                        let osl = &mut ov[qoff..qoff + d];
+                        for (&p, &koff) in scores.iter().zip(coords.iter()) {
+                            let w_p = p * inv;
+                            let vsl = &vv[koff..koff + d];
+                            for i in 0..d { osl[i] += w_p * vsl[i]; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Tensor::from_vec(ov, (b, t, h, w, nh, d), q.device())?.to_dtype(orig_dt)
+}
+
+pub fn snake_beta(x: &Tensor, alpha: &Tensor, beta: &Tensor, log_params: bool) -> Result<Tensor> {
+    let (_b, c, _l) = x.dims3()?;
+    let xc = x.contiguous()?;
+    let ac = alpha.to_dtype(DType::F32)?.reshape((c,))?.contiguous()?;
+    let bc = beta.to_dtype(DType::F32)?.reshape((c,))?.contiguous()?;
+    let dt = xc.dtype();
+    let xf = xc.to_dtype(DType::F32)?;
+    let a = if log_params { ac.exp()? } else { ac }.reshape((1, c, 1))?;
+    let bt = if log_params { bc.exp()? } else { bc }.reshape((1, c, 1))?;
+    let inv_b = (bt + 1e-9f64)?.recip()?;
+    let s = xf.broadcast_mul(&a)?.sin()?;
+    let s2 = (&s * &s)?;
+    (&xf + &s2.broadcast_mul(&inv_b)?)?.to_dtype(dt)
+}
+
+pub fn mmq_gguf_f32(
+    _x: &Tensor,
+    _raw_w: &Tensor,
+    _gtype: crate::weights::GgmlType,
+    _out_features: usize,
+    _in_features: usize,
+) -> Result<Tensor> {
+    candle_core::bail!("mmq_gguf_f32 requires cuda")
+}

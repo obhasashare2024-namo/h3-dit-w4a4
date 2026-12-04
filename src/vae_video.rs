@@ -67,7 +67,7 @@ struct Encoder {
     quant_conv: Conv,
 }
 
-pub struct VideoVae {
+pub struct H3VideoVae {
     dev: Device,
     dtype: DType,
     tile_batch: usize,
@@ -77,7 +77,7 @@ pub struct VideoVae {
     std: Tensor,
 }
 
-impl VideoVae {
+impl H3VideoVae {
     pub fn load(path: &str, dev: &Device, mem: &MemoryConfig) -> Result<Self> {
         let f = SafeFile::open(path)?;
         let dtype = mem.vae_dtype()?;
@@ -820,4 +820,792 @@ fn write_part(out: &mut CpuVid, pos: &mut usize, mut part: CpuVid) {
         out.d[dst..dst + n * fs].copy_from_slice(&part.d[src..src + n * fs]);
     }
     *pos += n;
+}
+
+
+// ----------------------------------------------------------------------------------------------
+// LTX-2.5 Unified CausalDiffusionVAE (NADiffusionDecoder + Causal Encoder)
+
+fn pixel_norm_c(x: &Tensor, eps: f64) -> Result<Tensor> {
+    let denom = (x.sqr()?.mean_keepdim(1)? + eps)?.sqrt()?;
+    Ok(x.broadcast_div(&denom)?)
+}
+
+fn patchify_hw4(x: &Tensor) -> Result<Tensor> {
+    // [B, C, F, H*4, W*4] -> [B, C*16, F, H, W] following rearrange "b c f (h q) (w r) -> b (c r q) f h w"
+    let (b, c, f, hp, wp) = x.dims5()?;
+    let (h, w) = (hp / 4, wp / 4);
+    x.reshape(&[b, c, f, h, 4, w, 4][..])?
+        .permute(vec![0, 1, 6, 4, 2, 3, 5])?
+        .contiguous()?
+        .reshape((b, c * 16, f, h, w))
+        .map_err(Into::into)
+}
+
+fn unpatchify_hw4(x: &Tensor) -> Result<Tensor> {
+    // [B, C*16, F, H, W] -> [B, C, F, H*4, W*4] inverse of rearrange "b (c r q) f h w -> b c f (h q) (w r)"
+    let (b, cp, f, h, w) = x.dims5()?;
+    let c = cp / 16;
+    x.reshape(&[b, c, 4, 4, f, h, w][..])?
+        .permute(vec![0, 1, 4, 5, 3, 6, 2])?
+        .contiguous()?
+        .reshape((b, c, f, h * 4, w * 4))
+        .map_err(Into::into)
+}
+
+fn na_rope_tables(t: usize, h: usize, w: usize, head_dim: usize, base: f64, dev: &Device) -> Result<(Tensor, Tensor)> {
+    // default_rope_dim_split(64) -> (16, 24, 24) => (8, 12, 12) pairs
+    let mut dt = (head_dim / 4) / 2 * 2;
+    let mut dhw = (head_dim - dt) / 2;
+    if dhw % 2 != 0 {
+        dt -= 2;
+        dhw = (head_dim - dt) / 2;
+    }
+    let inv = |d: usize| -> Vec<f64> {
+        (0..d / 2)
+            .map(|i| 1.0 / base.powf((2 * i) as f64 / (d as f64)))
+            .collect()
+    };
+    let it = inv(dt);
+    let ih = inv(dhw);
+    let iw = inv(dhw);
+    let half = head_dim / 2;
+    let total = t * h * w;
+    let mut cos_v = Vec::with_capacity(total * half);
+    let mut sin_v = Vec::with_capacity(total * half);
+    for ti in 0..t {
+        let tf = ti as f64;
+        for hi in 0..h {
+            let hf = hi as f64;
+            for wi in 0..w {
+                let wf = wi as f64;
+                for &f in &it {
+                    let a = tf * f;
+                    cos_v.push(a.cos() as f32);
+                    sin_v.push(a.sin() as f32);
+                }
+                for &f in &ih {
+                    let a = hf * f;
+                    cos_v.push(a.cos() as f32);
+                    sin_v.push(a.sin() as f32);
+                }
+                for &f in &iw {
+                    let a = wf * f;
+                    cos_v.push(a.cos() as f32);
+                    sin_v.push(a.sin() as f32);
+                }
+            }
+        }
+    }
+    let shape = (1usize, total, 1usize, half);
+    Ok((Tensor::from_vec(cos_v, shape, dev)?, Tensor::from_vec(sin_v, shape, dev)?))
+}
+
+struct NaAttn3d {
+    dim: usize,
+    heads: usize,
+    head_dim: usize,
+    kernel: (usize, usize, usize),
+    qkv: QLinear,
+    proj: QLinear,
+    q_norm: Tensor,
+    k_norm: Tensor,
+}
+
+impl NaAttn3d {
+    fn load(f: &Arc<SafeFile>, p: &str, dim: usize, kernel: (usize, usize, usize), place: Placement, dev: &Device) -> Result<Self> {
+        let head_dim = 64usize;
+        Ok(Self {
+            dim,
+            heads: dim / head_dim,
+            head_dim,
+            kernel,
+            qkv: QLinear::load(f, &format!("{p}.qkv"), place, dev, DType::F32)?,
+            proj: QLinear::load(f, &format!("{p}.proj"), place, dev, DType::F32)?,
+            q_norm: f.load_as(&format!("{p}.q_norm.weight"), dev, DType::F32)?,
+            k_norm: f.load_as(&format!("{p}.k_norm.weight"), dev, DType::F32)?,
+        })
+    }
+
+    fn fwd5d<F: Fn(&Tensor) -> Result<Tensor>>(&self, x: &Tensor, pre_fn: F, rope: (&Tensor, &Tensor), add_residual: bool) -> Result<Tensor> {
+        let (b, t, h, w, _) = x.dims5()?;
+        let scale = (self.head_dim as f32).sqrt().recip();
+        let q_w = (&self.q_norm * (scale as f64))?;
+        let dev = x.device();
+        let frame_chunk = ((2usize << 25) / (h * w * self.dim).max(1)).max(1).min(t);
+
+        let mut qs = Vec::new();
+        let mut ks = Vec::new();
+        let mut vs = Vec::new();
+        let mut t0 = 0usize;
+        while t0 < t {
+            let tc = frame_chunk.min(t - t0);
+            let sl = pre_fn(&x.narrow(1, t0, tc)?)?;
+            let qkv = self.qkv.forward(&sl.reshape((b * tc * h * w, self.dim))?)?;
+            let qkv = qkv.reshape((b, tc * h * w, 3, self.heads, self.head_dim))?;
+            let qc = qkv.narrow(2, 0, 1)?.squeeze(2)?;
+            let kc = qkv.narrow(2, 1, 1)?.squeeze(2)?;
+            let vc = qkv.narrow(2, 2, 1)?.squeeze(2)?;
+
+            let qc = ops::rms_norm(&qc, Some(&q_w), 1e-6)?;
+            let kc = ops::rms_norm(&kc, Some(&self.k_norm), 1e-6)?;
+
+            let s_off = t0 * h * w;
+            let s_len = tc * h * w;
+            let cos_sl = rope.0.narrow(1, s_off, s_len)?;
+            let sin_sl = rope.1.narrow(1, s_off, s_len)?;
+            let qc = kernels::rope_ltx25(&qc, &cos_sl, &sin_sl, false)?;
+            let kc = kernels::rope_ltx25(&kc, &cos_sl, &sin_sl, false)?;
+
+            qs.push(qc.reshape(&[b, tc, h, w, self.heads, self.head_dim][..])?);
+            ks.push(kc.reshape(&[b, tc, h, w, self.heads, self.head_dim][..])?);
+            vs.push(vc.reshape(&[b, tc, h, w, self.heads, self.head_dim][..])?);
+            t0 += tc;
+        }
+        let q_all = if qs.len() == 1 { qs.pop().unwrap() } else { Tensor::cat(&qs, 1)? };
+        let k_all = if ks.len() == 1 { ks.pop().unwrap() } else { Tensor::cat(&ks, 1)? };
+        let v_all = if vs.len() == 1 { vs.pop().unwrap() } else { Tensor::cat(&vs, 1)? };
+
+        let att = kernels::na3d_fwd(&q_all, &k_all, &v_all, self.kernel, (false, false, false), 1.0)?;
+        drop(q_all);
+        drop(k_all);
+        drop(v_all);
+        let att = att.reshape((b, t, h, w, self.dim))?;
+
+        let mut outs = Vec::new();
+        let mut t1 = 0usize;
+        while t1 < t {
+            let tc = frame_chunk.min(t - t1);
+            let sl = att.narrow(1, t1, tc)?.reshape((b * tc * h * w, self.dim))?;
+            let p = self.proj.forward(&sl)?.reshape((b, tc, h, w, self.dim))?;
+            outs.push(p);
+            t1 += tc;
+        }
+        let y = if outs.len() == 1 { outs.pop().unwrap() } else { Tensor::cat(&outs, 1)? };
+        let _ = dev;
+        if add_residual {
+            Ok((x + y)?)
+        } else {
+            Ok(y)
+        }
+    }
+}
+
+struct NaSwiGlu {
+    dim: usize,
+    w_up: QLinear,
+    w_gate: QLinear,
+    w_down: QLinear,
+}
+
+impl NaSwiGlu {
+    fn load(f: &Arc<SafeFile>, p: &str, dim: usize, place: Placement, dev: &Device) -> Result<Self> {
+        Ok(Self {
+            dim,
+            w_up: QLinear::load(f, &format!("{p}.w_up"), place, dev, DType::F32)?,
+            w_gate: QLinear::load(f, &format!("{p}.w_gate"), place, dev, DType::F32)?,
+            w_down: QLinear::load(f, &format!("{p}.w_down"), place, dev, DType::F32)?,
+        })
+    }
+
+    fn fwd5d<F: Fn(&Tensor) -> Result<Tensor>>(&self, x: &Tensor, pre_fn: F) -> Result<Tensor> {
+        let (b, t, h, w, _) = x.dims5()?;
+        let frame_chunk = (65536usize / (h * w).max(1)).max(1).min(t);
+        let mut outs = Vec::new();
+        let mut t0 = 0usize;
+        while t0 < t {
+            let tc = frame_chunk.min(t - t0);
+            let sl = pre_fn(&x.narrow(1, t0, tc)?)?.reshape((b * tc * h * w, self.dim))?;
+            let g = ops::silu(&self.w_gate.forward(&sl)?)?;
+            let u = self.w_up.forward(&sl)?;
+            let y = self.w_down.forward(&(g * u)?)?.reshape((b, tc, h, w, self.dim))?;
+            outs.push(y);
+            t0 += tc;
+        }
+        let res = if outs.len() == 1 { outs.pop().unwrap() } else { Tensor::cat(&outs, 1)? };
+        Ok((x + res)?)
+    }
+}
+
+struct NaDetBlock {
+    norm1: Tensor,
+    attn: NaAttn3d,
+    norm2: Tensor,
+    mlp: NaSwiGlu,
+}
+
+impl NaDetBlock {
+    fn load(f: &Arc<SafeFile>, p: &str, dim: usize, kernel: (usize, usize, usize), place: Placement, dev: &Device) -> Result<Self> {
+        Ok(Self {
+            norm1: f.load_as(&format!("{p}.norm1.weight"), dev, DType::F32)?,
+            attn: NaAttn3d::load(f, &format!("{p}.attn"), dim, kernel, place, dev)?,
+            norm2: f.load_as(&format!("{p}.norm2.weight"), dev, DType::F32)?,
+            mlp: NaSwiGlu::load(f, &format!("{p}.mlp"), dim, place, dev)?,
+        })
+    }
+
+    fn fwd(&self, x: &Tensor, rope: (&Tensor, &Tensor)) -> Result<Tensor> {
+        let h = self.attn.fwd5d(x, |s| ops::rms_norm(s, Some(&self.norm1), 1e-6), rope, true)?;
+        self.mlp.fwd5d(&h, |s| ops::rms_norm(s, Some(&self.norm2), 1e-6))
+    }
+}
+
+struct NaDiffBlock {
+    context_proj: QLinear,
+    scale_shift_table: Tensor, // [7, 256]
+    norm1: Tensor,
+    attn: NaAttn3d,
+    norm2: Tensor,
+    mlp: NaSwiGlu,
+    dim: usize,
+}
+
+impl NaDiffBlock {
+    fn load(f: &Arc<SafeFile>, p: &str, dim: usize, kernel: (usize, usize, usize), place: Placement, dev: &Device) -> Result<Self> {
+        Ok(Self {
+            context_proj: QLinear::load(f, &format!("{p}.context_proj"), place, dev, DType::F32)?,
+            scale_shift_table: f.load_as(&format!("{p}.scale_shift_table"), dev, DType::F32)?,
+            norm1: f.load_as(&format!("{p}.norm1.weight"), dev, DType::F32)?,
+            attn: NaAttn3d::load(f, &format!("{p}.attn"), dim, kernel, place, dev)?,
+            norm2: f.load_as(&format!("{p}.norm2.weight"), dev, DType::F32)?,
+            mlp: NaSwiGlu::load(f, &format!("{p}.mlp"), dim, place, dev)?,
+            dim,
+        })
+    }
+
+    fn fwd(&self, x: &Tensor, ctx: &Tensor, modulation: &[Tensor], rope: (&Tensor, &Tensor)) -> Result<Tensor> {
+        let (b, t, h, w, _) = x.dims5()?;
+        let frame_chunk = (65536usize / (h * w).max(1)).max(1).min(t);
+        let mut ctx_adds = Vec::new();
+        let mut t0 = 0usize;
+        while t0 < t {
+            let tc = frame_chunk.min(t - t0);
+            let sl = ctx.narrow(1, t0, tc)?.reshape((b * tc * h * w, self.dim))?;
+            ctx_adds.push(self.context_proj.forward(&sl)?.reshape((b, tc, h, w, self.dim))?);
+            t0 += tc;
+        }
+        let ctx_p = if ctx_adds.len() == 1 { ctx_adds.pop().unwrap() } else { Tensor::cat(&ctx_adds, 1)? };
+        let x = (x + ctx_p)?;
+
+        let sc_msa = (&modulation[0] + &self.scale_shift_table.narrow(0, 0, 1)?.reshape((1, 1, 1, 1, self.dim))?)?;
+        let sh_msa = (&modulation[1] + &self.scale_shift_table.narrow(0, 1, 1)?.reshape((1, 1, 1, 1, self.dim))?)?;
+        let sc_mlp = (&modulation[3] + &self.scale_shift_table.narrow(0, 3, 1)?.reshape((1, 1, 1, 1, self.dim))?)?;
+        let sh_mlp = (&modulation[4] + &self.scale_shift_table.narrow(0, 4, 1)?.reshape((1, 1, 1, 1, self.dim))?)?;
+
+        let h1 = self.attn.fwd5d(
+            &x,
+            |s| {
+                let n = ops::rms_norm(s, Some(&self.norm1), 1e-6)?;
+                Ok(n.broadcast_mul(&(&sc_msa + 1.0)?)?.broadcast_add(&sh_msa)?)
+            },
+            rope,
+            true,
+        )?;
+        self.mlp.fwd5d(&h1, |s| {
+            let n = ops::rms_norm(s, Some(&self.norm2), 1e-6)?;
+            Ok(n.broadcast_mul(&(&sc_mlp + 1.0)?)?.broadcast_add(&sh_mlp)?)
+        })
+    }
+}
+
+struct LinearPixelShuffleUpsample {
+    proj: QLinear,
+    stride: (usize, usize, usize),
+    out_channels: usize,
+}
+
+impl LinearPixelShuffleUpsample {
+    fn load(f: &Arc<SafeFile>, p: &str, stride: (usize, usize, usize), reduction: usize, in_c: usize, place: Placement, dev: &Device) -> Result<Self> {
+        let prod = stride.0 * stride.1 * stride.2;
+        let out_channels = (in_c * prod / reduction) / prod;
+        Ok(Self {
+            proj: QLinear::load(f, &format!("{p}.proj"), place, dev, DType::F32)?,
+            stride,
+            out_channels,
+        })
+    }
+
+    fn fwd(&self, x: &Tensor, drop_leading_frame: bool) -> Result<Tensor> {
+        let (b, t, h, w, in_c) = x.dims5()?;
+        let (p1, p2, p3) = self.stride;
+        let chunk = (65536usize / (h * w).max(1)).max(1).min(t);
+        let mut outs = Vec::new();
+        let mut t0 = 0usize;
+        while t0 < t {
+            let tc = chunk.min(t - t0);
+            let sl = x.narrow(1, t0, tc)?.reshape((b * tc * h * w, in_c))?;
+            let pr = self.proj.forward(&sl)?;
+            let sh = pr
+                .reshape(&[b, tc, h, w, self.out_channels, p1, p2, p3][..])?
+                .permute(vec![0, 1, 5, 2, 6, 3, 7, 4])?
+                .contiguous()?
+                .reshape((b, tc * p1, h * p2, w * p3, self.out_channels))?;
+            outs.push(sh);
+            t0 += tc;
+        }
+        let mut out = if outs.len() == 1 { outs.pop().unwrap() } else { Tensor::cat(&outs, 1)? };
+        if p1 == 2 && drop_leading_frame {
+            let t_full = out.dim(1)?;
+            out = out.narrow(1, 1, t_full - 1)?;
+        }
+        Ok(out)
+    }
+}
+
+struct CausalConv3dZero {
+    w: Tensor,
+    b: Tensor,
+    kt: usize,
+    ks: usize,
+}
+
+impl CausalConv3dZero {
+    fn load(f: &Arc<SafeFile>, p: &str, dev: &Device) -> Result<Self> {
+        let w = f.load_as(&format!("{p}.conv.weight"), dev, DType::F32)?;
+        let kt = w.dim(2)?;
+        let ks = w.dim(3)?;
+        let b = f.load_as(&format!("{p}.conv.bias"), dev, DType::F32)?;
+        Ok(Self { w, b, kt, ks })
+    }
+
+    fn fwd(&self, x: &Tensor) -> Result<Tensor> {
+        let (b, ci, _t, _, _) = x.dims5()?;
+        let p = self.ks / 2;
+        let mut xp = x.clone();
+        if p > 0 {
+            xp = xp.pad_with_zeros(3, p, p)?.pad_with_zeros(4, p, p)?;
+        }
+        // LTX-2.5 CausalConv3d repeats first frame `(kt - 1)` times at front
+        if self.kt > 1 {
+            let f0 = xp.narrow(2, 0, 1)?.repeat((1, 1, self.kt - 1, 1, 1))?;
+            xp = Tensor::cat(&[&f0, &xp], 2)?;
+        }
+        let (_, _, t_tot, h, w) = xp.dims5()?;
+        let t_out = t_tot - self.kt + 1;
+        let co = self.w.dim(0)?;
+        let mut acc: Option<Tensor> = None;
+        for k in 0..self.kt {
+            let frames = xp
+                .narrow(2, k, t_out)?
+                .permute((0, 2, 1, 3, 4))?
+                .contiguous()?
+                .reshape((b * t_out, ci, h, w))?;
+            let wk = self.w.narrow(2, k, 1)?.squeeze(2)?.contiguous()?;
+            let y = conv2d_chunked(&frames, &wk, 1)?;
+            acc = Some(match acc {
+                None => y,
+                Some(a) => (a + y)?,
+            });
+        }
+        let y = acc.unwrap();
+        let (_, _, ho, wo) = y.dims4()?;
+        let y = y.reshape((b, t_out, co, ho, wo))?.permute((0, 2, 1, 3, 4))?.contiguous()?;
+        Ok(y.broadcast_add(&self.b.reshape((1, co, 1, 1, 1))?)?)
+    }
+}
+
+struct Ltx25EncResBlock {
+    conv1: CausalConv3dZero,
+    conv2: CausalConv3dZero,
+}
+
+impl Ltx25EncResBlock {
+    fn load(f: &Arc<SafeFile>, p: &str, dev: &Device) -> Result<Self> {
+        Ok(Self {
+            conv1: CausalConv3dZero::load(f, &format!("{p}.conv1"), dev)?,
+            conv2: CausalConv3dZero::load(f, &format!("{p}.conv2"), dev)?,
+        })
+    }
+
+    fn fwd(&self, x: &Tensor) -> Result<Tensor> {
+        let h = ops::silu(&pixel_norm_c(x, 1e-8)?)?;
+        let h = self.conv1.fwd(&h)?;
+        let h = ops::silu(&pixel_norm_c(&h, 1e-8)?)?;
+        let h = self.conv2.fwd(&h)?;
+        Ok((x + h)?)
+    }
+}
+
+struct SpaceToDepthDownsample {
+    conv: CausalConv3dZero,
+    stride: (usize, usize, usize),
+    group_size: usize,
+    out_c: usize,
+}
+
+impl SpaceToDepthDownsample {
+    fn load(f: &Arc<SafeFile>, p: &str, in_c: usize, out_c: usize, stride: (usize, usize, usize), dev: &Device) -> Result<Self> {
+        let prod = stride.0 * stride.1 * stride.2;
+        Ok(Self {
+            conv: CausalConv3dZero::load(f, p, dev)?,
+            stride,
+            group_size: (in_c * prod) / out_c,
+            out_c,
+        })
+    }
+
+    fn fwd(&self, x: &Tensor) -> Result<Tensor> {
+        let (b, c, t, h, w) = x.dims5()?;
+        let (p1, p2, p3) = self.stride;
+        let x = if p1 == 2 {
+            let f0 = x.narrow(2, 0, 1)?;
+            Tensor::cat(&[&f0, x], 2)?
+        } else {
+            x.clone()
+        };
+        let t2 = x.dim(2)?;
+        let (dt, dh, dw) = (t2 / p1, h / p2, w / p3);
+        let skip = x
+            .reshape(&[b, c, dt, p1, dh, p2, dw, p3][..])?
+            .permute(vec![0, 1, 3, 5, 7, 2, 4, 6])?
+            .contiguous()?
+            .reshape(&[b, self.out_c, self.group_size, dt, dh, dw][..])?
+            .mean(2)?;
+        let conv_out = self.conv.fwd(&x)?;
+        let cc = conv_out.dim(1)?;
+        let c_res = conv_out
+            .reshape(&[b, cc, dt, p1, dh, p2, dw, p3][..])?
+            .permute(vec![0, 1, 3, 5, 7, 2, 4, 6])?
+            .contiguous()?
+            .reshape((b, cc * p1 * p2 * p3, dt, dh, dw))?;
+        Ok((c_res + skip)?)
+    }
+}
+
+enum Ltx25EncDownBlock {
+    Res(Vec<Ltx25EncResBlock>),
+    Down(SpaceToDepthDownsample),
+}
+
+struct Ltx25VideoEncoder {
+    conv_in: CausalConv3dZero,
+    down_blocks: Vec<Ltx25EncDownBlock>,
+    conv_out: CausalConv3dZero,
+}
+
+impl Ltx25VideoEncoder {
+    fn load(f: &Arc<SafeFile>, dev: &Device) -> Result<Self> {
+        let conv_in = CausalConv3dZero::load(f, "encoder.conv_in", dev)?;
+        let specs: &[(usize, Option<(&str, usize, usize, (usize, usize, usize))>)] = &[
+            (4, None),
+            (0, Some(("encoder.down_blocks.1.conv", 128, 256, (1, 2, 2)))),
+            (6, None),
+            (0, Some(("encoder.down_blocks.3.conv", 256, 512, (2, 1, 1)))),
+            (4, None),
+            (0, Some(("encoder.down_blocks.5.conv", 512, 1024, (2, 2, 2)))),
+            (2, None),
+            (0, Some(("encoder.down_blocks.7.conv", 1024, 1024, (2, 2, 2)))),
+            (2, None),
+        ];
+        let mut down_blocks = Vec::with_capacity(specs.len());
+        for (idx, (n_res, ds_opt)) in specs.iter().enumerate() {
+            if let Some((p, ic, oc, st)) = ds_opt {
+                down_blocks.push(Ltx25EncDownBlock::Down(SpaceToDepthDownsample::load(f, p, *ic, *oc, *st, dev)?));
+            } else {
+                let mut res = Vec::with_capacity(*n_res);
+                for r in 0..*n_res {
+                    res.push(Ltx25EncResBlock::load(f, &format!("encoder.down_blocks.{idx}.res_blocks.{r}"), dev)?);
+                }
+                down_blocks.push(Ltx25EncDownBlock::Res(res));
+            }
+        }
+        let conv_out = CausalConv3dZero::load(f, "encoder.conv_out", dev)?;
+        Ok(Self { conv_in, down_blocks, conv_out })
+    }
+
+    fn fwd(&self, frames: &Tensor) -> Result<Tensor> {
+        // frames: [T, H, W, 3] in [0, 1] -> mapped [-1, 1]
+        let x = ((frames.to_dtype(DType::F32)? * 2.0)? - 1.0)?;
+        let x = x.permute((3, 0, 1, 2))?.unsqueeze(0)?.contiguous()?; // [1, 3, T, H, W]
+        let x = patchify_hw4(&x)?;
+        let mut h = self.conv_in.fwd(&x)?;
+        for blk in &self.down_blocks {
+            h = match blk {
+                Ltx25EncDownBlock::Res(v) => {
+                    let mut cur = h;
+                    for rb in v {
+                        cur = rb.fwd(&cur)?;
+                    }
+                    cur
+                }
+                Ltx25EncDownBlock::Down(d) => d.fwd(&h)?,
+            };
+        }
+        h = ops::silu(&pixel_norm_c(&h, 1e-8)?)?;
+        let out = self.conv_out.fwd(&h)?; // [1, 129, T_lat, H/32, W/32]
+        Ok(out.narrow(1, 0, 128)?.contiguous()?)
+    }
+}
+
+pub struct Ltx25VideoVae {
+    dev: Device,
+    mean: Tensor, // [1, 128, 1, 1, 1]
+    std: Tensor,  // [1, 128, 1, 1, 1]
+    conv_in: QLinear,
+    det_stages: Vec<Vec<NaDetBlock>>,
+    upsamples: Vec<LinearPixelShuffleUpsample>,
+    conv_in_x_t: QLinear,
+    t_mlp0: QLinear,
+    t_mlp2: QLinear,
+    shared_adaln_proj: QLinear,
+    diff_blocks: Vec<NaDiffBlock>,
+    norm_out: Tensor,
+    conv_out: QLinear,
+    encoder: Option<Ltx25VideoEncoder>,
+}
+
+impl Ltx25VideoVae {
+    fn load(f: &Arc<SafeFile>, dev: &Device, mem: &MemoryConfig) -> Result<Self> {
+        let place = if !dev.is_cuda() {
+            Placement::Gpu
+        } else if mem.vae_resident {
+            let (free, _) = crate::config::vram_info().unwrap_or((0, 0));
+            if free >= (3u64 << 30) as usize { Placement::Gpu } else { Placement::Ram }
+        } else {
+            mem.offload
+        };
+        let stage_channels = [2048usize, 1024, 512, 512];
+        let stage_depths = [4usize, 6, 4, 2];
+        let stage_kernels = [(3usize, 7usize, 7usize), (3, 7, 7), (3, 5, 5), (3, 5, 5)];
+        let upsample_cfg = [((1usize, 2usize, 2usize), 2usize), ((2, 1, 1), 2), ((2, 2, 2), 1), ((2, 2, 2), 2)];
+
+        let mut det_stages = Vec::with_capacity(4);
+        let mut upsamples = Vec::with_capacity(4);
+        for si in 0..4 {
+            let mut st = Vec::with_capacity(stage_depths[si]);
+            for bi in 0..stage_depths[si] {
+                st.push(NaDetBlock::load(f, &format!("decoder.det_stages.{si}.{bi}"), stage_channels[si], stage_kernels[si], place, dev)?);
+            }
+            det_stages.push(st);
+            let (stride, red) = upsample_cfg[si];
+            upsamples.push(LinearPixelShuffleUpsample::load(f, &format!("decoder.upsamples.{si}"), stride, red, stage_channels[si], place, dev)?);
+        }
+        let mut diff_blocks = Vec::with_capacity(8);
+        for bi in 0..8 {
+            diff_blocks.push(NaDiffBlock::load(f, &format!("decoder.diff_blocks.{bi}"), 256, (11, 11, 11), place, dev)?);
+        }
+        let encoder = if f.has("encoder.conv_in.conv.weight") {
+            Some(Ltx25VideoEncoder::load(f, dev)?)
+        } else {
+            None
+        };
+        log::info(&format!(
+            "video VAE: LTX-2.5 CausalDiffusionVAE (NA stages 1-4 + 8xStage5 diff, device={:?}, place={:?}, enc={})",
+            dev,
+            place,
+            encoder.is_some()
+        ));
+        Ok(Self {
+            dev: dev.clone(),
+            mean: f.load_as("per_channel_statistics.mean-of-means", dev, DType::F32)?.reshape((1, 128, 1, 1, 1))?,
+            std: f.load_as("per_channel_statistics.std-of-means", dev, DType::F32)?.reshape((1, 128, 1, 1, 1))?,
+            conv_in: QLinear::load(f, "decoder.conv_in", Placement::Gpu, dev, DType::F32)?,
+            det_stages,
+            upsamples,
+            conv_in_x_t: QLinear::load(f, "decoder.conv_in_x_t", Placement::Gpu, dev, DType::F32)?,
+            t_mlp0: QLinear::load(f, "decoder.t_embedder.mlp.0", Placement::Gpu, dev, DType::F32)?,
+            t_mlp2: QLinear::load(f, "decoder.t_embedder.mlp.2", Placement::Gpu, dev, DType::F32)?,
+            shared_adaln_proj: QLinear::load(f, "decoder.shared_adaln.proj", Placement::Gpu, dev, DType::F32)?,
+            diff_blocks,
+            norm_out: f.load_as("decoder.norm_out.weight", dev, DType::F32)?,
+            conv_out: QLinear::load(f, "decoder.conv_out", Placement::Gpu, dev, DType::F32)?,
+            encoder,
+        })
+    }
+
+    fn decode_raw(&self, z_norm: &Tensor, x_t_noise: Option<&Tensor>) -> Result<Tensor> {
+        let z_un = z_norm
+            .to_device(&self.dev)?
+            .to_dtype(DType::F32)?
+            .broadcast_mul(&self.std)?
+            .broadcast_add(&self.mean)?;
+        let (b, _, t_z, h_z, w_z) = z_un.dims5()?;
+
+        // pad_trailing=2
+        let pad_n = 2usize;
+        let last = z_un.narrow(2, t_z - 1, 1)?.repeat((1, 1, pad_n, 1, 1))?;
+        let zp = Tensor::cat(&[&z_un, &last], 2)?;
+        let mut x = zp.permute((0, 2, 3, 4, 1))?.contiguous()?; // [B, T_z+2, H_z, W_z, 128]
+        let t_pad = x.dim(1)?;
+        x = self
+            .conv_in
+            .forward(&x.reshape((b * t_pad * h_z * w_z, 128))?)?
+            .reshape((b, t_pad, h_z, w_z, 2048))?;
+
+        for si in 0..4 {
+            let (_, tc, hc, wc, _) = x.dims5()?;
+            let rope = na_rope_tables(tc, hc, wc, 64, 10000.0, &self.dev)?;
+            for blk in &self.det_stages[si] {
+                x = blk.fwd(&x, (&rope.0, &rope.1))?;
+            }
+            x = self.upsamples[si].fwd(&x, true)?;
+        }
+        let ctx_len = x.dim(1)?;
+        let context = x.narrow(1, 0, ctx_len - pad_n * 8)?.contiguous()?; // [B, T5, H5, W5, 256]
+        let (_, t5, h5, w5, c5) = context.dims5()?;
+
+        // Stage 5 single-step x0 diffusion
+        let x_t = match x_t_noise {
+            Some(noise) => noise.to_device(&self.dev)?.to_dtype(DType::F32)?,
+            None => {
+                let mut gen = crate::rng::TorchGen::new(0);
+                gen.randn_tensor(&[b, 3, t5, h5 * 4, w5 * 4], &self.dev)?
+            }
+        };
+        let x_t_pat = patchify_hw4(&x_t)?.permute((0, 2, 3, 4, 1))?.contiguous()?;
+        let mut dx = self
+            .conv_in_x_t
+            .forward(&x_t_pat.reshape((b * t5 * h5 * w5, 48))?)?
+            .reshape((b, t5, h5, w5, c5))?;
+
+        // t_embedder(1000.0)
+        let log_max = 10000.0f64.ln();
+        let mut sin_emb = vec![0f32; 256];
+        for i in 0..128 {
+            let ang = 1000.0f64 * (-log_max * (i as f64) / 128.0).exp();
+            sin_emb[i] = ang.cos() as f32;
+            sin_emb[128 + i] = ang.sin() as f32;
+        }
+        let te = Tensor::from_vec(sin_emb, (1, 256), &self.dev)?;
+        let te = self.t_mlp2.forward(&ops::silu(&self.t_mlp0.forward(&te)?)?)?;
+        let sh = self.shared_adaln_proj.forward(&ops::silu(&te)?)?; // [1, 7*256]
+        let modulation: Vec<Tensor> = (0..7)
+            .map(|i| sh.narrow(1, i * c5, c5).and_then(|t| t.reshape((1, 1, 1, 1, c5))))
+            .collect::<candle_core::Result<Vec<_>>>()?;
+
+        let rope5 = na_rope_tables(t5, h5, w5, 64, 10000.0, &self.dev)?;
+        for blk in &self.diff_blocks {
+            dx = blk.fwd(&dx, &context, &modulation, (&rope5.0, &rope5.1))?;
+        }
+        let out_norm = ops::rms_norm(&dx, Some(&self.norm_out), 1e-6)?;
+        let out_pat = self
+            .conv_out
+            .forward(&out_norm.reshape((b * t5 * h5 * w5, c5))?)?
+            .reshape((b, t5, h5, w5, 48))?
+            .permute((0, 4, 1, 2, 3))?
+            .contiguous()?;
+        let raw_pix = unpatchify_hw4(&out_pat)?; // [B, 3, T, H, W] in [-1, 1]
+        Ok((((raw_pix + 1.0)? * 0.5)?).clamp(0.0, 1.0)?)
+    }
+
+    fn decode_cpuvid(&self, z: &Tensor) -> Result<CpuVid> {
+        let px = self.decode_raw(z, None)?.squeeze(0)?.to_device(&Device::Cpu)?;
+        CpuVid::from_tensor(&px)
+    }
+
+    fn encode_image(&self, img: &Tensor) -> Result<Tensor> {
+        self.encode_frames(&img.unsqueeze(0)?)
+    }
+
+    fn encode_frames(&self, frames: &Tensor) -> Result<Tensor> {
+        let enc = self.encoder.as_ref().ok_or_else(|| anyhow::anyhow!("LTX-2.5 VideoVae has no encoder"))?;
+        let f_dev = frames.to_device(&self.dev)?;
+        let means = enc.fwd(&f_dev)?;
+        Ok(means.broadcast_sub(&self.mean)?.broadcast_div(&self.std)?)
+    }
+}
+
+enum VideoVaeInner {
+    H3(H3VideoVae),
+    Ltx25(Box<Ltx25VideoVae>),
+}
+
+/// Unified Multi-Model Video VAE (`H3` ViT3D or `LTX-2.5` CausalDiffusionVAE).
+pub struct VideoVae {
+    inner: VideoVaeInner,
+}
+
+impl VideoVae {
+    pub fn load(path: &str, dev: &Device, mem: &MemoryConfig) -> Result<Self> {
+        let f = SafeFile::open(path)?;
+        if f.has("decoder.det_stages.0.0.attn.qkv.weight") && f.has("per_channel_statistics.mean-of-means") {
+            Ok(Self {
+                inner: VideoVaeInner::Ltx25(Box::new(Ltx25VideoVae::load(&f, dev, mem)?)),
+            })
+        } else {
+            Ok(Self {
+                inner: VideoVaeInner::H3(H3VideoVae::load(path, dev, mem)?),
+            })
+        }
+    }
+
+    pub fn decode(&self, z: &Tensor) -> Result<Tensor> {
+        match &self.inner {
+            VideoVaeInner::H3(h) => h.decode(z),
+            VideoVaeInner::Ltx25(l) => Ok(l.decode_raw(z, None)?.squeeze(0)?.to_device(&Device::Cpu)?),
+        }
+    }
+
+    pub fn decode_cpuvid(&self, z: &Tensor) -> Result<CpuVid> {
+        match &self.inner {
+            VideoVaeInner::H3(h) => h.decode_cpuvid(z),
+            VideoVaeInner::Ltx25(l) => l.decode_cpuvid(z),
+        }
+    }
+
+    pub fn encode_image(&self, img: &Tensor) -> Result<Tensor> {
+        match &self.inner {
+            VideoVaeInner::H3(h) => h.encode_image(img),
+            VideoVaeInner::Ltx25(l) => l.encode_image(img),
+        }
+    }
+
+    pub fn encode_frames(&self, frames: &Tensor) -> Result<Tensor> {
+        match &self.inner {
+            VideoVaeInner::H3(h) => h.encode_frames(frames),
+            VideoVaeInner::Ltx25(l) => l.encode_frames(frames),
+        }
+    }
+}
+
+#[cfg(test)]
+mod ltx25_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn cos_sim(a: &[f32], b: &[f32]) -> (f64, usize) {
+        let (mut dot, mut na, mut nb, mut nans) = (0.0f64, 0.0f64, 0.0f64, 0usize);
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            if !x.is_finite() || !y.is_finite() {
+                nans += 1;
+                continue;
+            }
+            dot += (x as f64) * (y as f64);
+            na += (x as f64).powi(2);
+            nb += (y as f64).powi(2);
+        }
+        (dot / (na.sqrt() * nb.sqrt() + 1e-12), nans)
+    }
+
+    #[test]
+    fn test_ltx25_video_vae_oracle_gpu_and_cpu() -> Result<()> {
+        let oracle_path = "/mnt/4tbs/tmp/ltx25_oracle/ref_all.h3lt";
+        let vvae_path = "/mnt/4tbs/models/vae/ltx25_uncensored_video_vae.safetensors";
+        if !Path::new(oracle_path).is_file() || !Path::new(vvae_path).is_file() {
+            println!("[SKIP] oracle or ltx25 video_vae missing");
+            return Ok(());
+        }
+        let mut f = std::fs::File::open(oracle_path)?;
+        for _ in 0..10 {
+            let _ = crate::dit_ltx25::read_h3lt_tensor(&mut f, &Device::Cpu)?;
+        }
+        let zv_small = crate::dit_ltx25::read_h3lt_tensor(&mut f, &Device::Cpu)?;
+        let rgb_ref = crate::dit_ltx25::read_h3lt_tensor(&mut f, &Device::Cpu)?; // [1, 17, 128, 128, 3]
+        let ref_chw = rgb_ref.squeeze(0)?.permute((3, 0, 1, 2))?.contiguous()?.flatten_all()?.to_vec1::<f32>()?;
+
+        let mem = MemoryConfig::default();
+        let cuda = Device::new_cuda(0)?;
+        let vae_gpu = VideoVae::load(vvae_path, &cuda, &mem)?;
+        let out_gpu = vae_gpu.decode(&zv_small)?;
+        let (cg, ng) = cos_sim(&out_gpu.flatten_all()?.to_vec1::<f32>()?, &ref_chw);
+        println!("[oracle video_vae GPU] shape={:?} cos={cg:.6} nans={ng}", out_gpu.dims());
+        assert!(ng == 0 && cg >= 0.99, "GPU video_vae cos={cg}");
+
+        let vae_cpu = VideoVae::load(vvae_path, &Device::Cpu, &mem)?;
+        let out_cpu = vae_cpu.decode(&zv_small)?;
+        let (cc, nc) = cos_sim(&out_cpu.flatten_all()?.to_vec1::<f32>()?, &ref_chw);
+        println!("[oracle video_vae CPU] shape={:?} cos={cc:.6} nans={nc}", out_cpu.dims());
+        assert!(nc == 0 && cc >= 0.99, "CPU video_vae cos={cc}");
+        Ok(())
+    }
 }

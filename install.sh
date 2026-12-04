@@ -168,12 +168,23 @@ else
   BACKEND="cuda"
 
   if ! command -v nvcc >/dev/null 2>&1; then
-    for d in /usr/local/cuda/bin /usr/local/cuda-*/bin /opt/cuda/bin; do
+    for d in /usr/local/cuda/bin /usr/local/cuda-*/bin /opt/cuda/bin /opt/cuda-*/bin; do
       if [ -x "$d/nvcc" ]; then
         export PATH="$d:$PATH"
+        cuda_lib="$(dirname "$d")/lib64"
+        if [ -d "$cuda_lib" ]; then
+          export LIBRARY_PATH="${cuda_lib}${LIBRARY_PATH:+:$LIBRARY_PATH}"
+          export LD_LIBRARY_PATH="${cuda_lib}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        fi
         break
       fi
     done
+  fi
+  if [ -z "${NVCC_PREPEND_FLAGS:-}" ] && command -v g++-11 >/dev/null 2>&1 && command -v g++ >/dev/null 2>&1; then
+    gcc_maj="$(g++ -dumpversion | cut -d. -f1)"
+    if [ "${gcc_maj:-0}" -ge 13 ]; then
+      export NVCC_PREPEND_FLAGS="-ccbin $(command -v g++-11)"
+    fi
   fi
 
   if command -v nvcc >/dev/null 2>&1; then

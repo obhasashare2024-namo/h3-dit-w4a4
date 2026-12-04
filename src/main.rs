@@ -75,6 +75,12 @@ struct Mem {
     mlp_chunk: Option<usize>,
     #[arg(long, default_value_t = 0)]
     device: usize,
+    /// Video VAE device: auto | gpu | cpu (e.g. cpu to keep 100% VRAM free).
+    #[arg(long)]
+    video_device: Option<String>,
+    /// Audio VAE device: auto | gpu | cpu.
+    #[arg(long)]
+    audio_device: Option<String>,
 }
 
 impl Mem {
@@ -99,6 +105,12 @@ impl Mem {
         }
         if let Some(v) = self.mlp_chunk {
             m.mlp_chunk = v;
+        }
+        if let Some(v) = &self.video_device {
+            m.video_vae_device = v.clone();
+        }
+        if let Some(v) = &self.audio_device {
+            m.audio_vae_device = v.clone();
         }
         Ok(m)
     }
@@ -606,9 +618,11 @@ fn main() -> Result<()> {
             let memc = mem.resolve()?;
             let dev = h3_rs::backend::new_device(mem.device)?;
             h3_rs::kernels::keep_pool_memory(&dev);
-            let paths = ModelPaths::resolve(&models.models_dir, models.dit.as_deref().unwrap_or("minimax_h3_fl2va_pruned_int8_convrot.safetensors"), &models.text_encoder, &models.video_vae, &models.audio_vae)?;
             let (zv, za) = pipeline::load_latents(&latents, &dev)?;
-            let frames = pipeline::frames_for_latent(zv.dim(2)?);
+            let v_ltx25 = zv.dim(1)? == 128;
+            let a_ltx25 = za.dim(1)? == 8;
+            let paths = ModelPaths::resolve_vaes(&models.models_dir, models.dit.as_deref(), v_ltx25, a_ltx25, &models.video_vae, &models.audio_vae)?;
+            let frames = if v_ltx25 { (zv.dim(2)?.saturating_sub(1)) * 8 + 1 } else { pipeline::frames_for_latent(zv.dim(2)?) };
             pipeline::decode_and_write(&zv, &za, frames, &paths, &memc, &dev, &output, 18)?;
         }
     }

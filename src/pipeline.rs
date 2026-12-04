@@ -59,6 +59,49 @@ pub struct ModelPaths {
 pub const DEFAULT_UPSCALER: &str = "minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors";
 
 impl ModelPaths {
+    /// Scan `<models_dir>/vae/` when `requested` is still at the H3 default and an LTX-2.5 DiT/latent is used.
+    fn resolve_vae_file(models_dir: &Path, is_ltx25: bool, is_audio: bool, requested: &str) -> Result<PathBuf> {
+        let p = Path::new(requested);
+        if p.is_file() {
+            return Ok(p.to_path_buf());
+        }
+        let vae_dir = models_dir.join("vae");
+        let default_h3 = if is_audio { "minimax_h3_audio_vae_fp32.safetensors" } else { "minimax_h3_video_vae_fp16.safetensors" };
+        if !is_ltx25 && !is_audio && requested == default_h3 {
+            let int8_p = vae_dir.join("minimax_h3_video_vae_int8_convrot.safetensors");
+            if int8_p.is_file() {
+                return Ok(int8_p);
+            }
+        }
+        if is_ltx25 && requested == default_h3 {
+            let candidates = if is_audio {
+                ["ltx25_uncensored_audio_vae.safetensors", "ltx25_audio_vae.safetensors", "ltx25-audio-vae.safetensors"]
+            } else {
+                ["ltx25_uncensored_video_vae.safetensors", "ltx25_video_vae.safetensors", "ltx25-video-vae.safetensors"]
+            };
+            for c in candidates {
+                let cp = vae_dir.join(c);
+                if cp.is_file() {
+                    return Ok(cp);
+                }
+            }
+            let needle = if is_audio { "vocoder." } else { "per_channel_statistics." };
+            if let Ok(entries) = std::fs::read_dir(&vae_dir) {
+                let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|ep| ep.extension().and_then(|s| s.to_str()) == Some("safetensors")).collect();
+                paths.sort();
+                for ep in paths {
+                    if let Ok(sf) = crate::weights::SafeFile::open(&ep) {
+                        if !sf.names_with_prefix(needle).is_empty() {
+                            return Ok(ep);
+                        }
+                    }
+                }
+            }
+            anyhow::bail!("LTX-2.5 {} VAE not found in {}; pass --{}-vae explicitly", if is_audio { "audio" } else { "video" }, vae_dir.display(), if is_audio { "audio" } else { "video" });
+        }
+        crate::download::ensure(&vae_dir, requested)
+    }
+
     /// Resolve each name against `<models_dir>/<subdir>/` unless it is already a path to a file.
     pub fn resolve(models_dir: &Path, dit: &str, te: &str, vvae: &str, avae: &str) -> Result<Self> {
         let r = |sub: &str, n: &str| -> Result<PathBuf> {
@@ -68,7 +111,41 @@ impl ModelPaths {
             }
             crate::download::ensure(&models_dir.join(sub), n)
         };
-        Ok(Self { dit: r("diffusion_models", dit)?, text_encoder: r("text_encoders", te)?, video_vae: r("vae", vvae)?, audio_vae: r("vae", avae)?, upscaler: None, models_dir: models_dir.to_path_buf() })
+        let dit_p = r("diffusion_models", dit)?;
+        let is_ltx25 = crate::variants::detect_architecture(&dit_p).unwrap_or(crate::variants::Architecture::H3) == crate::variants::Architecture::Ltx25Av;
+        let te_p = if is_ltx25 {
+            let p = Path::new(te);
+            if p.is_file() { p.to_path_buf() } else { models_dir.join("text_encoders").join(te) }
+        } else {
+            r("text_encoders", te)?
+        };
+        Ok(Self {
+            dit: dit_p,
+            text_encoder: te_p,
+            video_vae: Self::resolve_vae_file(models_dir, is_ltx25, false, vvae)?,
+            audio_vae: Self::resolve_vae_file(models_dir, is_ltx25, true, avae)?,
+            upscaler: None,
+            models_dir: models_dir.to_path_buf(),
+        })
+    }
+
+    /// Resolve only the Video and Audio VAEs (for `h3 decode`, avoiding DiT/TE downloads).
+    pub fn resolve_vaes(models_dir: &Path, dit_hint: Option<&str>, v_is_ltx25: bool, a_is_ltx25: bool, vvae: &str, avae: &str) -> Result<Self> {
+        let dit_p = match dit_hint {
+            Some(d) => {
+                let p = Path::new(d);
+                if p.is_file() { p.to_path_buf() } else { models_dir.join("diffusion_models").join(d) }
+            }
+            None => PathBuf::new(),
+        };
+        Ok(Self {
+            dit: dit_p,
+            text_encoder: PathBuf::new(),
+            video_vae: Self::resolve_vae_file(models_dir, v_is_ltx25, false, vvae)?,
+            audio_vae: Self::resolve_vae_file(models_dir, a_is_ltx25, true, avae)?,
+            upscaler: None,
+            models_dir: models_dir.to_path_buf(),
+        })
     }
 
     /// Look for the latent upscaler `name` (a path, or a file in `<models_dir>/latent_upscale_models/`).
@@ -409,14 +486,16 @@ impl Engine {
 
     pub fn video_vae(&mut self) -> Result<&VideoVae> {
         if self.vvae.is_none() {
-            self.vvae = Some(VideoVae::load(&self.paths.video_vae.display().to_string(), &self.dev, &self.mem)?);
+            let vdev = resolve_vae_device(&self.mem.video_vae_device, &self.dev)?;
+            self.vvae = Some(VideoVae::load(&self.paths.video_vae.display().to_string(), &vdev, &self.mem)?);
         }
         Ok(self.vvae.as_ref().unwrap())
     }
 
     fn audio_vae(&mut self) -> Result<&AudioVae> {
         if self.avae.is_none() {
-            self.avae = Some(AudioVae::load(&self.paths.audio_vae.display().to_string(), &self.dev)?);
+            let adev = resolve_vae_device(&self.mem.audio_vae_device, &self.dev)?;
+            self.avae = Some(AudioVae::load(&self.paths.audio_vae.display().to_string(), &adev)?);
         }
         Ok(self.avae.as_ref().unwrap())
     }
@@ -457,6 +536,19 @@ impl Engine {
     }
 }
 
+fn resolve_vae_device(pref: &str, default_dev: &Device) -> Result<Device> {
+    match pref.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok(default_dev.clone()),
+        "cpu" => Ok(Device::Cpu),
+        "gpu" | "cuda" => crate::backend::new_device(0),
+        s if s.starts_with("cuda:") => {
+            let idx = s[5..].parse::<usize>().context("invalid cuda index")?;
+            crate::backend::new_device(idx)
+        }
+        other => bail!("unknown VAE device `{other}` (expected auto, gpu, cpu, or cuda:N)"),
+    }
+}
+
 fn vram() -> String {
     match vram_info() {
         Ok((f, t)) => format!("{:.1}/{:.1} GB VRAM used", (t - f) as f64 / 1e9, t as f64 / 1e9),
@@ -470,7 +562,119 @@ pub fn generate(req: &Request, paths: &ModelPaths, mem: &MemoryConfig, dev: &Dev
 }
 
 impl Engine {
+pub fn generate_ltx25(&mut self, req: &Request) -> Result<()> {
+    let dev = self.dev.clone();
+    let t_start = Instant::now();
+    let first = req.first_frame.as_deref().map(media::load_image).transpose()?;
+    let src_aspect = first.as_ref().map(|i| (i.dim(1).unwrap() as f64, i.dim(0).unwrap() as f64)).or(req.aspect);
+    let (w, h) = match (req.width, req.height, src_aspect) {
+        (Some(w), Some(h), _) => (w / 32 * 32, h / 32 * 32),
+        (Some(w), None, a) => {
+            let (aw, ah) = a.unwrap_or((16.0, 9.0));
+            (w / 32 * 32, r32(w as f64 * ah / aw))
+        }
+        (None, Some(h), a) => {
+            let (aw, ah) = a.unwrap_or((16.0, 9.0));
+            (r32(h as f64 * aw / ah), h / 32 * 32)
+        }
+        (None, None, Some((aw, ah))) => canvas_for_aspect(aw, ah, req.megapixels),
+        (None, None, None) => (768, 512),
+    };
+    let f_lat = ((req.length.max(1) - 1) / 8) + 1;
+    let frame_count = (f_lat - 1) * 8 + 1;
+    let audio_t = ((frame_count as f64 / FPS as f64) * 25.0).round().max(1.0) as usize;
+    let steps = if req.steps == 0 { 8 } else { req.steps };
+
+    log::info(&format!("[LTX-2.5] {w}x{h}, {frame_count} frames -> v_lat [1,128,{f_lat},{},{}], a_lat [1,8,{audio_t},16], steps={steps}", h / 32, w / 32));
+    progress::check()?;
+    progress::stage(Stage::Encoding);
+
+    // 1. Optional first frame encode (runs on VideoVae device before DiT loads)
+    let ff_lat = if let Some(img) = &first {
+        let resized = media::resize_lanczos(img, w, h, true)?;
+        let z = self.video_vae()?.encode_image(&resized)?;
+        self.release("vvae");
+        Some(z.to_device(&dev)?.to_dtype(DType::F32)?)
+    } else {
+        None
+    };
+
+    // 2. Text (+ optional VLM image) conditioning via LTX-2.5 9101 CPU service
+    let port_9101 = std::env::var("H3_LTX25_ENCODER_PORT").ok().and_then(|v| v.parse::<u16>().ok()).unwrap_or(9101);
+    let scratch_dir = if Path::new("/mnt/4tbs/tmp").is_dir() { PathBuf::from("/mnt/4tbs/tmp") } else { std::env::temp_dir() };
+    let tmp_cond = scratch_dir.join(format!("h3_ltx25_cond_{}.h3lt", std::process::id()));
+    let cond_url_body = serde_json::json!({
+        "prompt": req.prompt,
+        "negative": "",
+        "frame_rate": FPS as f64,
+        "image_path": req.first_frame,
+        "out_path": tmp_cond.display().to_string(),
+        "format": "h3lt",
+        "skip_negative": true,
+    });
+    let agent = ureq::AgentBuilder::new().timeout_read(std::time::Duration::from_secs(600)).build();
+    let resp = agent
+        .post(&format!("http://127.0.0.1:{port_9101}/encode"))
+        .set("Content-Type", "application/json")
+        .send_string(&serde_json::to_string(&cond_url_body)?)
+        .with_context(|| format!("LTX-2.5 text encoder on 127.0.0.1:{port_9101}/encode failed"))?;
+    let val: serde_json::Value = serde_json::from_reader(resp.into_reader())?;
+    if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        bail!("9101 /encode error: {val}");
+    }
+    let raw_ctx = {
+        let mut cf = std::fs::File::open(&tmp_cond)?;
+        crate::dit_ltx25::read_h3lt_tensor(&mut cf, &dev)?
+    };
+    let _ = std::fs::remove_file(&tmp_cond);
+
+    // 3. Load LTX-2.5 DiT, run Connectors, and sample AV latents
+    progress::stage(Stage::Sampling);
+    let dit = crate::dit_ltx25::Ltx25Dit::load(&self.paths.dit, &dev, &self.mem)?;
+    let proc_ctx = dit.encode_connectors(&raw_ctx)?;
+    drop(raw_ctx);
+
+    let sigmas = crate::dit_ltx25::flux_time_shift_sigmas(dit.cfg.flow_shift, steps);
+    let mut gen = crate::rng::TorchGen::new(req.seed);
+    let nv = gen.randn_tensor(&[1, 128, f_lat, h / 32, w / 32], &dev)?;
+    let na = gen.randn_tensor(&[1, 8, audio_t, 16], &dev)?;
+    let xv = (&nv * sigmas[0])?;
+    let xa = (&na * sigmas[0])?;
+    drop(nv);
+    drop(na);
+
+    let mut last = Instant::now();
+    let (zv, za) = dit.sample_av(&proc_ctx, xv, xa, ff_lat.as_ref(), &sigmas, FPS as f64, |step, total| {
+        progress::count(Stage::Sampling, step + 1, total);
+        log::info(&format!("[LTX-2.5] step {}/{} {:.3}s/it", step + 1, total, last.elapsed().as_secs_f64()));
+        last = Instant::now();
+        progress::check()
+    })?;
+    drop(dit);
+    drop(proc_ctx);
+    drop(ff_lat);
+    crate::kernels::trim_pool();
+
+    if let Some(save_p) = &req.save_latents {
+        if save_p.ends_with(".edlat") {
+            let mut out_f = std::fs::File::create(save_p)?;
+            crate::dit_ltx25::write_h3lt_tensor(&zv, &mut out_f)?;
+            crate::dit_ltx25::write_h3lt_tensor(&za, &mut out_f)?;
+        } else {
+            save_latents(save_p, &zv, &za)?;
+        }
+    }
+
+    // 4. Unified VideoVAE + AudioVAE decode + MP4/WAV mux
+    self.decode_and_write(&zv, &za, frame_count, &req.output, req.crf)?;
+    log::info(&format!("[LTX-2.5] done in {:.1}s -> {}", t_start.elapsed().as_secs_f64(), req.output));
+    Ok(())
+}
+
 pub fn generate(&mut self, req: &Request) -> Result<()> {
+    if crate::variants::detect_architecture(&self.paths.dit).unwrap_or(crate::variants::Architecture::H3) == crate::variants::Architecture::Ltx25Av {
+        return self.generate_ltx25(req);
+    }
     let dev = &self.dev.clone();
     let t_start = Instant::now();
     let first = req.first_frame.as_deref().map(media::load_image).transpose()?;
@@ -1228,6 +1432,17 @@ pub fn frames_for_latent(t: usize) -> usize {
 }
 
 pub fn load_latents(path: &str, dev: &Device) -> Result<(Tensor, Tensor)> {
+    use std::io::Read;
+    let mut hdr = [0u8; 4];
+    {
+        let mut f = std::fs::File::open(path)?;
+        if f.read_exact(&mut hdr).is_ok() && u32::from_le_bytes(hdr) == 0x48334C54 {
+            let mut rf = std::fs::File::open(path)?;
+            let zv = crate::dit_ltx25::read_h3lt_tensor(&mut rf, dev)?;
+            let za = crate::dit_ltx25::read_h3lt_tensor(&mut rf, dev)?;
+            return Ok((zv, za));
+        }
+    }
     let m = candle_core::safetensors::load(path, dev)?;
     Ok((m.get("video").context("video latent")?.to_dtype(DType::F32)?, m.get("audio").context("audio latent")?.to_dtype(DType::F32)?))
 }

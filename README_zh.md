@@ -16,6 +16,7 @@
 ## 目录导航
 
 - [核心特性](#核心特性)
+- [双架构统一引擎：H3 + LTX-2.5 AV-DiT 与多模型模块化 VAE](#双架构统一引擎h3--ltx-25-av-dit-与多模型模块化-vae)
 - [架构解耦必要性：为何传统单体 DiT 必然崩溃](#架构解耦必要性为何传统单体-dit-必然崩溃)
 - [突破官方 768P 枷锁：三大手搓底层基础设施与原生 1088P 渲染之谜](#突破官方-768p-枷锁三大手搓底层基础设施与原生-1088p-渲染之谜)
   - [1. 官方 768P 约束与 PyTorch 显存陷阱深度剖析](#1-官方-768p-约束与-pytorch-显存陷阱深度剖析)
@@ -56,6 +57,46 @@
   - **1080p 5s (80k tokens)**：**300.60s**（提速 1.97x，正式突破 5 分钟大关）。
   - **1080p 8s (121k tokens)**：**508.44s**（提速 1.79x，手搓纯 Rust W4A4 + FA2 FP16 相比初始 910.15s 节省 401.71s，相比社区 W4A8 的 820.32s 提速 1.61x，具备 100% 绝对数学真值；Attn8 延迟重缩放版为 530.29s）。
   - **1080p 12s (182k tokens)**：**1092.05s** (FlashAttention-2 生产标杆基准，全 47 层纯 FP16/BF16 零量化噪声)；Phase 4A Attn8 版实测为 **1125.42s ~ 1152.13s**（因小头数 H=2 的 48.5KB 共享内存限制导致 16.7% 低 Occupancy）。
+
+---
+
+## 双架构统一引擎：H3 + LTX-2.5 AV-DiT 与多模型模块化 VAE
+
+在保持仓库、Crate 与二进制名称不变（`h3-dit-w4a4` / `h3` / `server_9411`）的前提下，纯 Rust 推理底座现已统一融合 **MiniMax H3** 与 **LTX-2.5 AV-DiT**，复用共通 CUDA / 便携算子、三级 `Placement` 分层卸载（`vram`/`ram`/`disk`）以及自动识别模型架构的统一模块化 VAE：
+
+| 子系统 | 模块 / CLI | MiniMax H3 | LTX-2.5 AV-DiT |
+|---|---|---|---|
+| **DiT 核心** | `src/dit.rs`, `src/dit_ltx25.rs`, `src/variants.rs` | 47 层 H3 DiT (`W4A4`/`INT8`/`GGUF`) | 纯 Rust 1D Text Connectors + 48 层双流 AV-DiT (`dp4a Q4_K`/`Q6_K`、`f64` RoPE) |
+| **Audio VAE** | `src/vae_audio.rs` (`AudioVae`) | 32 kHz 立体声 H3 AudioVAE | 48 kHz 立体声 `CausalAudioAutoencoder` + `VocoderWithBWE` (`SnakeBeta` 算子) |
+| **Video VAE** | `src/vae_video.rs` (`VideoVae`) | H3 Causal 3D VideoVAE + 编码器 | `CausalDiffusionVAE`（`NADiffusionDecoder` 1-4 阶段 + 8 步 Stage-5 + 编码器） |
+| **VAE 设备调度** | `--video-device`, `--audio-device` (`auto\|gpu\|cpu\|cuda:N`) | 视频/音频独立指定 GPU 或 CPU | 视频 GPU + 音频 CPU 错峰运行，避免 8GB 显存争抢 |
+| **条件编码桥接** | `H3_LTX25_ENCODER_PORT`（默认 `9101`） | 纯 Rust Qwen3-VL-32B（或 `.edbin`） | 外部纯 CPU Gemma4 12B `/encode` + `/encode_first_frame`（`H3LT` 二进制格式） |
+| **多架构服务** | `server_9411` (`9004` / `9411`) + `h3 decode` | `/sample` -> `.edlat` -> `h3 decode` MP4+WAV | 自动识别模型架构 `/sample` -> `H3LT` `.edlat` -> `h3 decode` MP4+WAV |
+
+### 快捷用法与 GTX 1070 (`sm_61`, 8GB) 实机全链实测数据
+
+```bash
+# 纯 Rust LTX-2.5 图生音视频端到端（需已启动 CPU 9101 编码服务）
+h3 generate \
+  -p "cinematic natural motion, soft daylight, gentle breeze" \
+  --image input_first_frame.jpg --width 512 --height 320 --length 25 --steps 8 --seed 42 \
+  --dit /mnt/4tbs/models/diffusion_models/ltx25_uncensored_v1.1-Q4_K_M.gguf \
+  --video-vae /mnt/4tbs/models/vae/ltx25_uncensored_video_vae.safetensors \
+  --audio-vae /mnt/4tbs/models/vae/ltx25_uncensored_audio_vae.safetensors \
+  --video-device gpu --audio-device cpu --preset auto -o out.mp4
+
+# 仅解码 H3 / LTX-2.5 .edlat（纯 VAE 解析，不触发 DiT/TE 下载）
+h3 decode out.edlat --video-vae <vvae> --audio-vae <avae> --video-device gpu --audio-device cpu -o out.mp4
+```
+
+- **算子与数值真值回归 (`sm_61`, `--features cuda --lib -- --test-threads=1`)**：`33 passed; 0 failed; 1 ignored`（Connectors `cos=0.999992`、DiT 单步 `out_v cos=0.999836` / `out_a cos=0.999403`、AudioVAE GPU/CPU `cos=1.000000`、VideoVAE GPU/CPU `cos=0.997363`）。
+- **H3 Port `9004` + `h3 decode`（`768x448`、73 帧 / `3.04s`、6 步）**：DiT `/sample` `286.45s`（`47.74 s/step`），VideoVAE GPU `143.7s`，AudioVAE CPU `50.8s` -> `442,700` B H264 + 32 kHz 立体声 AAC。
+- **LTX-2.5 `h3 generate`（`512x320`、25 帧 / `1.04s`、8 步）**：DiT `~6.44 s/step`，VideoVAE GPU `32.9s`，AudioVAE CPU `31.7s`，全链 `153.9s` -> `120,054` B H264 + 48 kHz 立体声 AAC。
+- **LTX-2.5 Port `9004` `server_9411` + `h3 decode`（`512x320`、25 帧 / `1.04s`、8 步）**：DiT `/sample` `57.53s`（`7.19 s/step`，`vram:18/ram:30`），VideoVAE GPU `39.9s`，AudioVAE CPU `31.6s` -> `114,515` B H264 + 48 kHz 立体声 AAC。
+- **Port `9003`（`server_9411 --mode vae`）纯 CPU RAM（`0 MiB VRAM`）与 8s 端到端热切换实测**：
+  - `server_9411 --port 9003 --mode vae` 默认 `--video-device cpu --audio-device cpu`（`0 MiB VRAM`），自动识别 H3 / LTX-2.5 `.edlat`，优先加载 `minimax_h3_video_vae_int8_convrot.safetensors`（`2.7 GB`），且显存 `< 9 GiB` 时自动切换 RAM→GPU 逐层流式。
+  - **LTX-2.5 8s（`512x320`、193 帧 / `8.04s`、8 步）**：`9004` DiT `253.17s`（`31.65 s/step`）+ `9003` 纯 CPU RAM VideoVAE `8,358.7s` + AudioVAE `258.7s` = **`8,872.00s`**（`747,466` B，48 kHz 立体声）。
+  - **单进程 `9003` 零重启热切换（`H3 INT8 ConvRot 1080p 8s -> LTX-2.5 -> H3 3s`，GPU Video + CPU Audio）**：Step 1 H3 `1920x1088` 192 帧 VideoVAE **`2,732.9s`** + AudioVAE `150.1s`（总计 `2,896.72s`，`5,182,523` B，显存峰值 ~3.8 GiB）-> Step 2 LTX-2.5 `25` 帧 **`65.41s`**（视频 `33.0s` + 音频 `31.7s`）-> Step 3 H3 `768x448` `73` 帧 **`187.05s`**（视频 `135.7s` + 音频 `49.9s`）。
 
 ---
 

@@ -155,3 +155,19 @@ pub fn choose(models_dir: &Path) -> Result<Option<&'static Variant>> {
         eprintln!("no such model: {s}");
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Architecture {
+    H3,
+    Ltx25Av,
+}
+
+/// Detect DiT model architecture from tensor layout inside checkpoint.
+pub fn detect_architecture(path: &Path) -> Result<Architecture> {
+    let f = crate::weights::SafeFile::open(path)?;
+    Ok(if crate::dit_ltx25::detect_ltx25(&f) {
+        Architecture::Ltx25Av
+    } else {
+        Architecture::H3
+    })
+}

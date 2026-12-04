@@ -59,6 +59,10 @@ pub struct MemoryConfig {
     pub vae_resident: bool,
     /// Compute dtype of the video VAE: `f16` (ComfyUI default), `bf16` or `f32`.
     pub vae_dtype: String,
+    /// Device preference for VideoVAE: `auto`, `gpu`, or `cpu`.
+    pub video_vae_device: String,
+    /// Device preference for AudioVAE: `auto`, `gpu`, or `cpu`.
+    pub audio_vae_device: String,
 }
 
 impl Default for MemoryConfig {
@@ -101,6 +105,8 @@ impl Preset {
             vae_tile_batch: 4,
             vae_resident: true,
             vae_dtype: "f16".into(),
+            video_vae_device: "auto".into(),
+            audio_vae_device: "auto".into(),
         };
         match self {
             Preset::Auto => MemoryConfig { dit_gpu_blocks: -1, te_gpu_layers: -1, ..base },
