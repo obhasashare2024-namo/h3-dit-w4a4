@@ -102,6 +102,60 @@ h3 decode out.edlat --video-vae <vvae> --audio-vae <avae> --video-device gpu --a
 - **Single-Port DiT Router Hot-Swap (`server_9411 --mode dit`, `GET /models`, `--lazy-load`)**:
   - Supports per-request `model` switching (`h3`, `h3-flash`, `h3-pruned`, `ltx25`, filename, or full path; omitted `model` strictly defaults to startup `--model`) with unload-before-load (`drop` -> `dev.synchronize()` -> `trim_pool()`). Verified `H3 768p 8s` (`313.96s`) -> `ltx25 8s` (`58.50s`) -> `H3 768p 8s` (`357.49s`): `Post-unload VRAM 6.91/7.92 GiB free`, bit-identical round-trip (`cos=1.00000000`, `max_abs=0.0`).
 
+### Segmented MP4 Benchmark Table (GTX 1070 `sm_61`, 8 GB VRAM)
+
+| Output MP4 | Model & Config | Resolution / Duration | DiT (`.edlat`) | VideoVAE | AudioVAE | Total E2E |
+|---|---|---|---|---|---|---|
+| `e2e_h3_9004.mp4` | H3 `int8_convrot` (6 steps, GPU VAE) | `768x448` / 73f (`3.04s`) | `286.45s` (`47.74 s/step`) | `143.7s` (GPU) | `50.8s` (CPU) | `480.95s` |
+| `e2e_h3_def107_3s.mp4` | H3 `DEF-107` + INT8 ConvRot VAE (6 steps) | `768x448` / 73f (`3.04s`) | `299.53s` (`49.92 s/step`) | `144.9s` (GPU) | `51.1s` (CPU) | `496.86s` |
+| `e2e_h3_int8_hotswap_3s.mp4` | `9003` VAE Hot-Swap Step 3 (INT8 ConvRot) | `768x448` / 73f (`3.04s`) | *(reused `.edlat`)* | `135.7s` (GPU) | `49.9s` (CPU) | `187.05s` *(VAE)* |
+| `e2e_h3_8s_9003.mp4` | `9003` VAE Hot-Swap Step 1 (INT8 ConvRot) | `1920x1088` / 192f (`8.0s`) | *(reused `.edlat`)* | `2,732.9s` (GPU) | `150.1s` (CPU) | `2,896.72s` *(VAE)* |
+| `e2e_h3_def107_8s.mp4` | H3 `DEF-107` + INT8 ConvRot VAE (6 steps) | `1920x1088` / 192f (`8.0s`) | `9,488.18s` (`1,581.36 s/step`) | *(2,942.62s combined GPU+CPU VAE)* | *(included)* | `12,430.80s` |
+| `e2e_ltx25_9004.mp4` | LTX-2.5 `Q4_K_M` (8 steps, GPU VideoVAE) | `512x320` / 25f (`1.04s`) | `57.53s` (`7.19 s/step`) | `39.9s` (GPU) | `31.6s` (CPU) | `129.03s` |
+| `e2e_ltx25_hotswap_back.mp4` | `9003` VAE Hot-Swap Step 2 (GPU VideoVAE) | `512x320` / 25f (`1.04s`) | *(reused `.edlat`)* | `33.0s` (GPU) | `31.7s` (CPU) | `65.41s` *(VAE)* |
+| `e2e_ltx25_8s_9003.mp4` | LTX-2.5 `Q4_K_M` (8 steps, `9003` Pure CPU VAE) | `512x320` / 193f (`8.04s`) | `253.17s` (`31.65 s/step`) | `8,358.7s` (CPU) | `258.7s` (CPU) | `8,872.00s` |
+
+### Detailed Module Usage: DiT Router (`--mode dit`) & Auto-VAE (`--mode vae`)
+
+#### 1. DiT Service & Single-Port Router (`server_9411 --mode dit`)
+```bash
+# Start DiT Router on port 9004 (or 9411); add --lazy-load for 0 MiB startup VRAM
+server_9411 --mode dit --port 9004 --models-dir /mnt/4tbs/models \
+  --model /mnt/4tbs/models/diffusion_models/minimax_h3_fl2va_hyperflow_flash_14b-int8_convrot.safetensors \
+  --blocks 0
+```
+- `GET /health`: Non-blocking worker state (`dit_status`: `unloaded | loading | ready | swapping`), `active_model`, `default_model`, `total_swaps`.
+- `GET /models`: Lists available `.safetensors` / `.gguf` checkpoints under `<models_dir>/diffusion_models`, supported aliases (`h3`, `h3-flash`, `h3-pruned`, `ltx25`), and active state.
+- `POST /sample`:
+  ```json
+  {
+    "latent_path": "/path/to/stage1_input.edbin",
+    "output_path": "/path/to/out.edlat",
+    "steps": 6,
+    "seed": 42,
+    "model": "ltx25"
+  }
+  ```
+  - Omitting `"model"` **always** routes to the startup `--model` (preventing legacy client drift). Unknown `"model"` returns `HTTP 404` without unloading the active model.
+  - Hot-swap strictly unloads before loading (`drop` -> `dev.synchronize()` -> `trim_pool()`).
+
+#### 2. Unified VAE Service (`server_9411 --mode vae`) & CLI (`h3 decode`)
+```bash
+# Start VAE service on port 9003 (defaults to cpu/cpu = 0 MiB VRAM; override per request)
+server_9411 --mode vae --port 9003 --models-dir /mnt/4tbs/models --video-device cpu --audio-device cpu
+```
+- `POST /decode`: Automatically inspects `.edlat` latent channel dimensions (`zv.dim(1)==128` / `za.dim(1)==8` -> `Ltx25Av`, otherwise `H3`), resolves the corresponding Video/Audio VAEs (preferring `minimax_h3_video_vae_int8_convrot.safetensors` for H3), and hot-swaps via `CacheKey` + `trim_pool()`.
+- Per-request overrides: `"video_device": "gpu" | "cpu"`, `"audio_device": "gpu" | "cpu"`, `"crf": 18`.
+
+### Hardware Auto-Switching Status (`GTX 1070 sm_61` vs `RTX 3070 sm_86`)
+- **Implemented (Build & Single-Node Runtime)**:
+  - `install.sh` auto-detects GPU Compute Capability (`cc < 80` -> `cuda,serve`; `cc >= 80` -> `cuda,flash-attn,serve`).
+  - Runtime operator dispatch automatically isolates `cc < 75` (`sm_61`: `__dp4a` INT8 + F32 Online-Softmax + `PrequantI8` + `ScaledF16` on `s > 30,000`) from `cc >= 80` (`sm_86`: Ampere Tensor Core / Flash-Attn).
+  - VAE `server_9411 --mode vae` auto-checks `free_vram` (`< 9 GiB` H3 / `< 3.5 GiB` LTX-2.5) and switches between resident GPU weights and RAM-streamed `tile_batch=1`.
+- **Not Yet Implemented**:
+  - **Cross-node automatic GPU routing** (auto-dispatching requests across separate `3070` and `1070` hosts by queue/VRAM) is **not yet implemented**.
+  - End-to-end regression on physical **RTX 3070 (`sm_86`)** for the unified `DEF-408`/`DEF-409` commit (`e44e6e6`) is **pending physical 3070 verification** (currently verified on `GTX 1070 sm_61` with strict `cc < 75` isolation).
+
 ---
 
 ## Architectural Decoupling: Why Monolithic DiT Fails

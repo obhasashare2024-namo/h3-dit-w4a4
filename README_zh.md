@@ -102,6 +102,60 @@ h3 decode out.edlat --video-vae <vvae> --audio-vae <avae> --video-device gpu --a
 - **单端口 DiT Router 请求级热切换（`server_9411 --mode dit`，`GET /models`，`--lazy-load`）**：
   - 支持请求级 `model` 切换（`h3`/`h3-flash`/`h3-pruned`/`ltx25`、文件名或路径；缺省固定走启动 `--model`），严格先卸载再加载（`drop` -> `dev.synchronize()` -> `trim_pool()`）。实测 `H3 768p 8s`（`313.96s`）-> `ltx25 8s`（`58.50s`）-> `H3 768p 8s`（`357.49s`）：卸载后显存精确回到 `6.91/7.92 GiB free`，往返逐比特一致（`cos=1.00000000`, `max_abs=0.0`）。
 
+### 实测成品 MP4 分段耗时汇总表（GTX 1070 `sm_61`, 8 GB 显存）
+
+| 成品 MP4 | 模型与配置 | 分辨率 / 帧数 / 时长 | DiT（`.edlat`） | VideoVAE | AudioVAE | 全链总耗时 |
+|---|---|---|---|---|---|---|
+| `e2e_h3_9004.mp4` | H3 `int8_convrot`（6 步，GPU VAE） | `768x448` / 73 帧（`3.04s`） | `286.45s`（`47.74 s/step`） | `143.7s` (GPU) | `50.8s` (CPU) | `480.95s` |
+| `e2e_h3_def107_3s.mp4` | H3 `DEF-107` + INT8 ConvRot VAE（6 步） | `768x448` / 73 帧（`3.04s`） | `299.53s`（`49.92 s/step`） | `144.9s` (GPU) | `51.1s` (CPU) | `496.86s` |
+| `e2e_h3_int8_hotswap_3s.mp4` | `9003` 热切换第 3 步（INT8 ConvRot） | `768x448` / 73 帧（`3.04s`） | *（复用 `.edlat`）* | `135.7s` (GPU) | `49.9s` (CPU) | `187.05s` *（仅 VAE）* |
+| `e2e_h3_8s_9003.mp4` | `9003` 热切换第 1 步（INT8 ConvRot） | `1920x1088` / 192 帧（`8.0s`） | *（复用 `.edlat`）* | `2,732.9s` (GPU) | `150.1s` (CPU) | `2,896.72s` *（仅 VAE）* |
+| `e2e_h3_def107_8s.mp4` | H3 `DEF-107` + INT8 ConvRot VAE（6 步） | `1920x1088` / 192 帧（`8.0s`） | `9,488.18s`（`1,581.36 s/step`） | *（GPU+CPU VAE 合计 `2,942.62s`）* | *（含左栏）* | `12,430.80s` |
+| `e2e_ltx25_9004.mp4` | LTX-2.5 `Q4_K_M`（8 步，GPU VideoVAE） | `512x320` / 25 帧（`1.04s`） | `57.53s`（`7.19 s/step`） | `39.9s` (GPU) | `31.6s` (CPU) | `129.03s` |
+| `e2e_ltx25_hotswap_back.mp4` | `9003` 热切换第 2 步（GPU VideoVAE） | `512x320` / 25 帧（`1.04s`） | *（复用 `.edlat`）* | `33.0s` (GPU) | `31.7s` (CPU) | `65.41s` *（仅 VAE）* |
+| `e2e_ltx25_8s_9003.mp4` | LTX-2.5 `Q4_K_M`（8 步，`9003` 纯 CPU VAE） | `512x320` / 193 帧（`8.04s`） | `253.17s`（`31.65 s/step`） | `8,358.7s` (CPU) | `258.7s` (CPU) | `8,872.00s` |
+
+### DiT Router（`--mode dit`）与统一 VAE（`--mode vae`）详细使用说明
+
+#### 1. DiT 单端口热切换服务（`server_9411 --mode dit`）
+```bash
+# 启动 DiT Router（如 9004 / 9411）；加 --lazy-load 可实现启动 0 MiB 显存占位
+server_9411 --mode dit --port 9004 --models-dir /mnt/4tbs/models \
+  --model /mnt/4tbs/models/diffusion_models/minimax_h3_fl2va_hyperflow_flash_14b-int8_convrot.safetensors \
+  --blocks 0
+```
+- `GET /health`：非阻塞返回状态机（`dit_status`: `unloaded | loading | ready | swapping`）、`active_model`、`default_model`、`total_swaps`。
+- `GET /models`：扫描 `<models_dir>/diffusion_models` 下的 `.safetensors` / `.gguf` 权重、可用别名（`h3` / `h3-flash` / `h3-pruned` / `ltx25`）及当前激活状态。
+- `POST /sample`：
+  ```json
+  {
+    "latent_path": "/path/to/stage1_input.edbin",
+    "output_path": "/path/to/out.edlat",
+    "steps": 6,
+    "seed": 42,
+    "model": "ltx25"
+  }
+  ```
+  - 省略 `model` 字段时**永远**回落至启动 `--model`（防止旧版客户端结果漂移）；未知 `model` 直接返回 `HTTP 404` 且不触发卸载。
+  - 切换时严格执行先卸载再加载（`drop` -> `dev.synchronize()` -> `trim_pool()`）。
+
+#### 2. 统一 VAE 解码服务（`server_9411 --mode vae`）与 CLI（`h3 decode`）
+```bash
+# 启动 VAE 服务（默认 cpu/cpu = 0 MiB 显存，可通过请求 JSON 动态指定 gpu/cpu）
+server_9411 --mode vae --port 9003 --models-dir /mnt/4tbs/models --video-device cpu --audio-device cpu
+```
+- `POST /decode`：自动读取 `.edlat` 张量维度（`zv.dim(1)==128` / `za.dim(1)==8` 判定为 `Ltx25Av`，否则为 `H3`），自动匹配对应 Video/Audio VAE（H3 优先加载 `minimax_h3_video_vae_int8_convrot.safetensors`）并通过 `CacheKey` + `trim_pool()` 零重启热切换。
+- 请求级可覆盖字段：`"video_device": "gpu" | "cpu"`、`"audio_device": "gpu" | "cpu"`、`"crf": 18`。
+
+### 硬件自动智能切换说明（GTX 1070 `sm_61` 与 RTX 3070 `sm_86`）
+- **已落实（编译期与单机运行时自动分派）**：
+  - `install.sh` 自动识别显卡 Compute Capability（`cc < 80` 编译 `cuda,serve`；`cc >= 80` 编译 `cuda,flash-attn,serve`）。
+  - 单机算子自动隔离分派：`cc < 75`（如 `1070 sm_61`）自动启用 `__dp4a` INT8 + F32 Online-Softmax + `PrequantI8` + `ScaledF16`（`s > 30,000`）；`cc >= 80`（如 `3070 sm_86`）自动走 Ampere Tensor Core / Flash-Attn 路径，互不干扰。
+  - `server_9411 --mode vae` 运行时自动检测 `free_vram`（H3 `< 9 GiB` / LTX-2.5 `< 3.5 GiB`），自动在常驻 GPU 与 RAM 流式 `tile_batch=1` 间切换。
+- **尚未落实（明确标注）**：
+  - **跨主机/多卡智能调度路由**（如根据负载或显存在 `3070` 节点与 `1070` 节点之间自动转发请求）**尚未实现**。
+  - 当前统一里程碑（`e44e6e6`）已在 `GTX 1070 (sm_61)` 上完成全量实测，`RTX 3070 (sm_86)` 实体机端到端回归**尚待后续在 3070 实机复测确认**。
+
 ---
 
 ## 架构解耦必要性：为何传统单体 DiT 必然崩溃

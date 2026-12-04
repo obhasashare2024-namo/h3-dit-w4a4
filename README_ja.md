@@ -102,6 +102,48 @@ h3 decode out.edlat --video-vae <vvae> --audio-vae <avae> --video-device gpu --a
 - **単一ポート DiT Router ホットスワップ (`server_9411 --mode dit`, `GET /models`, `--lazy-load`)**:
   - リクエスト毎の `model` 切替 (`h3`/`h3-flash`/`h3-pruned`/`ltx25`、ファイル名、フルパス対応；未指定時は起動 `--model` 固定) と厳格なアンロード先行解放 (`drop` -> `dev.synchronize()` -> `trim_pool()`) を実装。`H3 768p 8s` (`313.96s`) -> `ltx25 8s` (`58.50s`) -> `H3 768p 8s` (`357.49s`) 往復で解放後 VRAM `6.91/7.92 GiB free`、ビット完全一致 (`cos=1.00000000`, `max_abs=0.0`) を確認。
 
+### 実測 MP4 セグメント別所要時間一覧（GTX 1070 `sm_61`, 8 GB VRAM）
+
+| 出力 MP4 | モデル・構成 | 解像度 / フレーム / 長さ | DiT（`.edlat`） | VideoVAE | AudioVAE | 合計時間 |
+|---|---|---|---|---|---|---|
+| `e2e_h3_9004.mp4` | H3 `int8_convrot`（6 ステップ, GPU VAE） | `768x448` / 73f（`3.04s`） | `286.45s`（`47.74 s/step`） | `143.7s` (GPU) | `50.8s` (CPU) | `480.95s` |
+| `e2e_h3_def107_3s.mp4` | H3 `DEF-107` + INT8 ConvRot VAE（6 ステップ） | `768x448` / 73f（`3.04s`） | `299.53s`（`49.92 s/step`） | `144.9s` (GPU) | `51.1s` (CPU) | `496.86s` |
+| `e2e_h3_int8_hotswap_3s.mp4` | `9003` VAE ホットスワップ Step 3（INT8 ConvRot） | `768x448` / 73f（`3.04s`） | *（既存 `.edlat` 再利用）* | `135.7s` (GPU) | `49.9s` (CPU) | `187.05s` *（VAE のみ）* |
+| `e2e_h3_8s_9003.mp4` | `9003` VAE ホットスワップ Step 1（INT8 ConvRot） | `1920x1088` / 192f（`8.0s`） | *（既存 `.edlat` 再利用）* | `2,732.9s` (GPU) | `150.1s` (CPU) | `2,896.72s` *（VAE のみ）* |
+| `e2e_h3_def107_8s.mp4` | H3 `DEF-107` + INT8 ConvRot VAE（6 ステップ） | `1920x1088` / 192f（`8.0s`） | `9,488.18s`（`1,581.36 s/step`） | *（GPU+CPU VAE 計 `2,942.62s`）* | *（左欄に含む）* | `12,430.80s` |
+| `e2e_ltx25_9004.mp4` | LTX-2.5 `Q4_K_M`（8 ステップ, GPU VideoVAE） | `512x320` / 25f（`1.04s`） | `57.53s`（`7.19 s/step`） | `39.9s` (GPU) | `31.6s` (CPU) | `129.03s` |
+| `e2e_ltx25_hotswap_back.mp4` | `9003` VAE ホットスワップ Step 2（GPU VideoVAE） | `512x320` / 25f（`1.04s`） | *（既存 `.edlat` 再利用）* | `33.0s` (GPU) | `31.7s` (CPU) | `65.41s` *（VAE のみ）* |
+| `e2e_ltx25_8s_9003.mp4` | LTX-2.5 `Q4_K_M`（8 ステップ, `9003` 純 CPU VAE） | `512x320` / 193f（`8.04s`） | `253.17s`（`31.65 s/step`） | `8,358.7s` (CPU) | `258.7s` (CPU) | `8,872.00s` |
+
+### DiT Router（`--mode dit`）および統合 VAE（`--mode vae`）利用ガイド
+
+#### 1. 単一ポート DiT ホットスワップサーバー（`server_9411 --mode dit`）
+```bash
+# DiT Router 起動（9004 / 9411 等）；--lazy-load で起動時 VRAM 0 MiB
+server_9411 --mode dit --port 9004 --models-dir /mnt/4tbs/models \
+  --model /mnt/4tbs/models/diffusion_models/minimax_h3_fl2va_hyperflow_flash_14b-int8_convrot.safetensors \
+  --blocks 0
+```
+- `GET /health`: ノンブロッキングで状態機械（`dit_status`: `unloaded | loading | ready | swapping`）、`active_model`、`default_model`、`total_swaps` を返却。
+- `GET /models`: `<models_dir>/diffusion_models` 配下の `.safetensors` / `.gguf`、エイリアス（`h3` / `h3-flash` / `h3-pruned` / `ltx25`）、現在のロード状態を一覧表示。
+- `POST /sample`: `"model"` 指定時は動的に切替（未知モデルは `HTTP 404`）、省略時は常に起動 `--model` を使用。切替時は必ずアンロード先行（`drop` -> `dev.synchronize()` -> `trim_pool()`）を実行。
+
+#### 2. 統合 VAE デコードサービス（`server_9411 --mode vae`）と CLI（`h3 decode`）
+```bash
+# VAE サービス起動（既定 cpu/cpu = 0 MiB VRAM；リクエスト毎に gpu/cpu 切替可）
+server_9411 --mode vae --port 9003 --models-dir /mnt/4tbs/models --video-device cpu --audio-device cpu
+```
+- `POST /decode`: `.edlat` のテンソル次元から `H3` / `Ltx25Av` を自動判定し、適切な Video/Audio VAE（H3 は `minimax_h3_video_vae_int8_convrot.safetensors` を優先）へ `CacheKey` + `trim_pool()` で再起動なしにホットスワップ。
+
+### ハードウェア自動切替の実装状況（GTX 1070 `sm_61` vs RTX 3070 `sm_86`）
+- **実装済み（ビルド時・単一ノード実行時の自動ディスパッチ）**：
+  - `install.sh` が Compute Capability を自動判定（`cc < 80` は `cuda,serve`、`cc >= 80` は `cuda,flash-attn,serve`）。
+  - 実行時は `cc < 75`（`sm_61`: `__dp4a` INT8 + F32 Online-Softmax + `PrequantI8` + `ScaledF16`）と `cc >= 80`（`sm_86`: Ampere Tensor Core / Flash-Attn）を完全分離。
+  - VAE `--mode vae` は空き VRAM（H3 `< 9 GiB` / LTX-2.5 `< 3.5 GiB`）に応じて常駐 GPU と RAM ストリーミング（`tile_batch=1`）を自動切替。
+- **未実装（今後の課題として明記）**：
+  - **複数ホスト間（例: `3070` 機と `1070` 機）を跨ぐ自動負荷分散・スマートルーティング**は**未実装**です。
+  - 統合コミット（`e44e6e6`）の **RTX 3070 (`sm_86`) 実機 E2E 回帰テスト**は未実施です（現在は `GTX 1070 sm_61` 実機＋`cc < 75` 厳格隔離で検証済み）。
+
 ---
 
 ## アーキテクチャの分離・疎結合化の必要性
