@@ -1267,9 +1267,19 @@ impl Dit {
         let inner = h * d;
         let (hg, w) = (h / groups, h / groups * d);
         let s = n1.dim(0)?;
+        let n1_pq = if qkv.loras.is_empty() && crate::kernels::can_use_prequant_i8(&self.dev) && crate::weights::int8_enabled() {
+            if let crate::weights::QFormat::Int8 { convrot } = qkv.fmt {
+                let k_in = n1.dim(1)?;
+                let fuse = convrot.map(|g| crate::kernels::can_fuse_rotation(k_in, g)).unwrap_or(false);
+                let (free_vram_pq, _) = crate::config::vram_info().unwrap_or((0, 0));
+                if (convrot.is_none() || fuse) && free_vram_pq > n1.elem_count() + 1_200_000_000 {
+                    Some(crate::kernels::quantize_i8_for_linear(&n1, fuse)?)
+                } else { None }
+            } else { None }
+        } else { None };
         let proj = |base: usize, g: usize| -> Result<Tensor> {
             let r0 = base + g * w;
-            qkv.rows(r0, w, &self.dev)?.forward_raw(&n1, &r_qkv.rows(r0, w)?, chunk)
+            qkv.rows(r0, w, &self.dev)?.forward_raw_prequant(&n1, n1_pq.as_ref(), &r_qkv.rows(r0, w)?, chunk)
         };
         let (free_vram_att, _) = crate::config::vram_info().unwrap_or((0, 0));
         let att_bytes_calc = s * inner * self.dtype.size_in_bytes();
@@ -1372,6 +1382,7 @@ impl Dit {
                 sys::cuEventDestroy_v2(prev_ev);
             }
         }
+        drop(n1_pq);
         println!("[attend_grouped_qkv] loop finished, dropping n1...");
         drop(n1);
         if let Some(full) = att_full {
@@ -1589,7 +1600,11 @@ impl Dit {
         let zero_offload_env = std::env::var("H3_ZERO_OFFLOAD").map(|v| v != "0" && v != "false");
         let use_zero_offload = zero_offload_env.unwrap_or(free_vram_now >= 2_000_000_000);
 
-        let (n1, x_saved, x_holder, dev_ref) = if use_zero_offload {
+        let use_scaled_f16_x = !use_zero_offload && x.dim(0)? > 30000 && self.dtype == DType::F32
+            && crate::kernels::can_use_prequant_i8(dev)
+            && std::env::var("H3_SCALED_F16_X").map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off")).unwrap_or(true);
+
+        let (n1, x_saved, x_scaled, x_holder, dev_ref) = if use_zero_offload {
             println!("[dit] run_block: ZERO ACTIVATION OFFLOAD (X persistent on GPU), free VRAM={:.2} GB", free_vram_now as f64 / 1e9);
             let x_h = Some(x);
             let n1 = {
@@ -1599,7 +1614,12 @@ impl Dit {
                 println!("[dit] after rms_modulate: free VRAM={:.2} GB", crate::config::vram_info().unwrap_or((0,0)).0 as f64 / 1e9);
                 res
             };
-            (n1, None, x_h, dev)
+            (n1, None, None, x_h, dev)
+        } else if use_scaled_f16_x {
+            println!("[dit] run_block: compressing x to Scaled-F16 on GPU (1.30 GB, ZERO Host DMA), free VRAM={:.2} GB", free_vram_now as f64 / 1e9);
+            let sf = prof::time("pack x scaled_f16", dev, || crate::kernels::to_scaled_f16(&x))?;
+            prof::time("norm/mod in-place", dev, || kernels::rms_modulate_inplace(&x, &b.norm1, self.cfg.eps, &scale_msa, &shift_msa, cx.idx))?;
+            (x, None, Some(sf), None, dev)
         } else if x.dim(0)? > 30000 {
             println!("[dit] run_block: offloading x to PINNED HOST DMA (IN-PLACE NORM1), free VRAM={:.2} GB", crate::config::vram_info().unwrap_or((0,0)).0 as f64 / 1e9);
             let s_dim = x.dim(0)?;
@@ -1632,14 +1652,14 @@ impl Dit {
 
             prof::time("norm/mod in-place", dev, || kernels::rms_modulate_inplace(&x, &b.norm1, self.cfg.eps, &scale_msa, &shift_msa, cx.idx))?;
             println!("[dit] run_block: x modulated in-place -> n1, free VRAM={:.2} GB", crate::config::vram_info().unwrap_or((0,0)).0 as f64 / 1e9);
-            (x, Some((s_dim, hidden_dim, total_bytes)), None, dev)
+            (x, Some((s_dim, hidden_dim, total_bytes)), None, None, dev)
         } else {
             let x_h = Some(x);
             let n1 = {
                 let x_ref = x_h.as_ref().unwrap();
                 prof::time("norm/mod", dev, || -> Result<Tensor> { Ok(kernels::rms_modulate(x_ref, &b.norm1, self.cfg.eps, &scale_msa, &shift_msa, cx.idx)?) })?
             };
-            (n1, None, x_h, dev)
+            (n1, None, None, x_h, dev)
         };
         let att_res = match &b.qkv {
             QkvProj::Fused(qkv) if groups > 1 => {
@@ -1667,7 +1687,9 @@ impl Dit {
             AttResult::Gpu(t) => t.dim(0)?,
             AttResult::Pinned(p) => p.s,
         };
-        let mut x = if let Some((s_dim, hidden_dim, total_bytes)) = x_saved {
+        let mut x = if let Some(sf) = x_scaled {
+            prof::time("unpack x scaled_f16", dev_ref, || crate::kernels::from_scaled_f16(&sf))?
+        } else if let Some((s_dim, hidden_dim, total_bytes)) = x_saved {
             let (free_x, _) = crate::config::vram_info().unwrap_or((0, 0));
             println!("[dit] run_block: transferring x from PINNED HOST back to GPU (DMA), free VRAM={:.2} GB, required={:.2} GB", free_x as f64 / 1e9, total_bytes as f64 / 1e9);
             let Device::Cuda(cd) = dev_ref else { bail!("CUDA device required for pinned offload") };

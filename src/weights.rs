@@ -1457,6 +1457,22 @@ impl QLinear {
         self.run(x, &p, chunk)
     }
 
+    /// Reuse pre-quantized INT8 activation on cc < 75 (__dp4a); falls back identically to forward_raw elsewhere.
+    pub fn forward_raw_prequant(&self, x: &Tensor, pq: Option<&crate::kernels::PrequantI8>, raw: &Raw, chunk: usize) -> Result<Tensor> {
+        if let Some(pq) = pq {
+            if self.loras.is_empty() && kernels::can_use_prequant_i8(x.device()) && int8_enabled() {
+                if let QFormat::Int8 { convrot } = self.fmt {
+                    let fuse = convrot.map(|g| kernels::can_fuse_rotation(pq.k, g)).unwrap_or(false);
+                    if (convrot.is_none() || fuse) && pq.rotate == fuse && x.dims2().map(|(m, k)| m == pq.m && k == pq.k).unwrap_or(false) {
+                        let scale = self.scale.as_ref().unwrap().get(x.device())?;
+                        return Ok(kernels::int8_linear_prequant(pq, &raw.w, &scale, self.bias.as_ref(), x.dtype())?);
+                    }
+                }
+            }
+        }
+        self.forward_raw(x, raw, chunk)
+    }
+
     pub fn run(&self, x: &Tensor, p: &Prepared, chunk: usize) -> Result<Tensor> {
         match p {
             Prepared::W4A4(raw) => self.apply_w4a4(x, raw, chunk),

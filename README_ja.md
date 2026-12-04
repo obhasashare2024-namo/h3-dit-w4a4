@@ -97,6 +97,10 @@ h3 decode out.edlat --video-vae <vvae> --audio-vae <avae> --video-device gpu --a
   - `server_9411 --port 9003 --mode vae` はデフォルトで `--video-device cpu --audio-device cpu` (`0 MiB VRAM`) で動作し、H3 / LTX-2.5 `.edlat` を自動判別、`minimax_h3_video_vae_int8_convrot.safetensors` (`2.7 GB`) を優先選択、空き VRAM `< 9 GiB` 時は自動で RAM→GPU ストリーミングに切り替えます。
   - **LTX-2.5 8s (`512x320`, 193フレーム / `8.04s`, 8ステップ)**: `9004` DiT `253.17s` (`31.65 s/step`) + `9003` 純 CPU RAM VideoVAE `8,358.7s` + AudioVAE `258.7s` = **`8,872.00s`** (`747,466` B, 48 kHz ステレオ)。
   - **単一 PID `9003` 再起動なしホットスワップ (`H3 INT8 ConvRot 1080p 8s -> LTX-2.5 -> H3 3s`, GPU Video + CPU Audio)**: Step 1 H3 `1920x1088` 192フレーム VideoVAE **`2,732.9s`** + AudioVAE `150.1s` (計 `2,896.72s`, `5,182,523` B, VRAM ~3.8 GiB) -> Step 2 LTX-2.5 `25`フレーム **`65.41s`** (`33.0s` + `31.7s`) -> Step 3 H3 `768x448` `73`フレーム **`187.05s`** (`135.7s` + `49.9s`)。
+- **Pascal (`sm_61`, `cc < 75`) DiT 独立高速化 (`PrequantI8` + `ScaledF16`, Ampere `sm_86` 非干渉)**:
+  - `PrequantI8` はブロック毎に `n1` を1回のみ事前量子化 (`3s` 1-step vs F32: `video cos=0.999995` / `audio cos=0.999974`, `nan=0`)；`ScaledF16` は長系列 (`s > 30,000`) の残差 `x` を `1.30 GB` GPU 常駐にして `ZERO Host DMA` を実現 (`H3_SCALED_F16_X=0` で無効化可)。
+- **単一ポート DiT Router ホットスワップ (`server_9411 --mode dit`, `GET /models`, `--lazy-load`)**:
+  - リクエスト毎の `model` 切替 (`h3`/`h3-flash`/`h3-pruned`/`ltx25`、ファイル名、フルパス対応；未指定時は起動 `--model` 固定) と厳格なアンロード先行解放 (`drop` -> `dev.synchronize()` -> `trim_pool()`) を実装。`H3 768p 8s` (`313.96s`) -> `ltx25 8s` (`58.50s`) -> `H3 768p 8s` (`357.49s`) 往復で解放後 VRAM `6.91/7.92 GiB free`、ビット完全一致 (`cos=1.00000000`, `max_abs=0.0`) を確認。
 
 ---
 

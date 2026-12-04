@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::mpsc as std_mpsc;
+use std::sync::{mpsc as std_mpsc, Arc, RwLock};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
@@ -72,6 +72,10 @@ struct Args {
 
     #[arg(long, default_value_t = true)]
     streaming: bool,
+
+    /// Lazy-load DiT on first /sample request instead of preloading at startup
+    #[arg(long, default_value_t = false)]
+    lazy_load: bool,
 }
 
 #[derive(Deserialize, Debug)]
@@ -83,6 +87,9 @@ struct SampleReq {
     steps: usize,
     #[serde(default = "default_seed")]
     seed: u64,
+    /// DEF-409: optional DiT model path, filename, or alias (h3/h3-flash/h3-pruned/ltx25)
+    #[serde(default)]
+    model: Option<String>,
 }
 
 fn default_output_path() -> String {
@@ -104,8 +111,94 @@ struct SampleResp {
     tier_distribution: String,
 }
 
+#[derive(Debug, Default, Clone, serde::Serialize)]
+struct DitRuntimeState {
+    status: String,
+    active_model: Option<String>,
+    active_path: Option<String>,
+    active_arch: Option<String>,
+    active_tiers: Option<String>,
+    last_error: Option<String>,
+    total_swaps: u64,
+    total_requests: u64,
+}
+
+#[derive(Clone)]
+struct DitRouterCtx {
+    models_dir: PathBuf,
+    default_model: String,
+    runtime: Arc<RwLock<DitRuntimeState>>,
+}
+
+const DEF409_MODEL_ALIASES: &[(&str, &str)] = &[
+    ("h3", "minimax_h3_fl2va_hyperflow_flash_14b-int8_convrot.safetensors"),
+    ("h3-flash", "minimax_h3_fl2va_hyperflow_flash_14b-int8_convrot.safetensors"),
+    ("h3-pruned", "minimax_h3_fl2va_pruned_int8_convrot.safetensors"),
+    ("ltx25", "ltx25_uncensored_v1.1-Q4_K_M.gguf"),
+];
+
+fn is_supported_dit_ext(path: &std::path::Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+        Some("safetensors" | "gguf")
+    )
+}
+
+fn resolve_dit_model_path(requested: Option<&str>, default_model: &str, models_dir: &std::path::Path) -> std::result::Result<(String, PathBuf), (u16, String)> {
+    let raw = match requested.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s,
+        None => {
+            let p = PathBuf::from(default_model);
+            let canon = std::fs::canonicalize(&p).unwrap_or(p);
+            return Ok((default_model.to_string(), canon));
+        }
+    };
+
+    let diffusion_dir = models_dir.join("diffusion_models");
+    let lowered = raw.to_ascii_lowercase();
+    if let Some((_, preferred_file)) = DEF409_MODEL_ALIASES.iter().find(|(a, _)| *a == lowered.as_str()) {
+        let cand = diffusion_dir.join(preferred_file);
+        if cand.is_file() {
+            let canon = std::fs::canonicalize(&cand).unwrap_or(cand);
+            return Ok((preferred_file.to_string(), canon));
+        }
+        return Err((404, format!("alias {raw} target {} not found", cand.display())));
+    }
+
+    let req_path = std::path::Path::new(raw);
+    if req_path.is_absolute() {
+        if !req_path.is_file() {
+            return Err((404, format!("model file does not exist: {}", req_path.display())));
+        }
+        if !is_supported_dit_ext(req_path) {
+            return Err((400, format!("unsupported model extension: {}", req_path.display())));
+        }
+        let canon = std::fs::canonicalize(req_path).unwrap_or_else(|_| req_path.to_path_buf());
+        return Ok((raw.to_string(), canon));
+    }
+
+    // Reject path traversal
+    if req_path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err((400, format!("invalid relative model path: {raw}")));
+    }
+
+    let in_diff = diffusion_dir.join(raw);
+    if in_diff.is_file() && is_supported_dit_ext(&in_diff) {
+        let canon = std::fs::canonicalize(&in_diff).unwrap_or(in_diff);
+        return Ok((raw.to_string(), canon));
+    }
+    let in_root = models_dir.join(raw);
+    if in_root.is_file() && is_supported_dit_ext(&in_root) {
+        let canon = std::fs::canonicalize(&in_root).unwrap_or(in_root);
+        return Ok((raw.to_string(), canon));
+    }
+    Err((404, format!("unknown model: {raw} (not found in {})", diffusion_dir.display())))
+}
+
 struct SampleJob {
     req: SampleReq,
+    resolved_model_name: String,
+    resolved_model_path: PathBuf,
     reply: oneshot::Sender<Result<SampleResp>>,
 }
 
@@ -192,8 +285,31 @@ fn write_edlat_tensor(t: &Tensor, out_f: &mut File) -> Result<()> {
     Ok(())
 }
 
+fn update_dit_state(
+    ctx: &DitRouterCtx,
+    status: &str,
+    active_model: Option<String>,
+    active_path: Option<String>,
+    active_arch: Option<String>,
+    active_tiers: Option<String>,
+    last_error: Option<String>,
+    inc_swap: bool,
+    inc_req: bool,
+) {
+    let mut rt = ctx.runtime.write().unwrap_or_else(|e| e.into_inner());
+    rt.status = status.to_string();
+    rt.active_model = active_model;
+    rt.active_path = active_path;
+    rt.active_arch = active_arch;
+    rt.active_tiers = active_tiers;
+    rt.last_error = last_error;
+    if inc_swap { rt.total_swaps += 1; }
+    if inc_req { rt.total_requests += 1; }
+}
+
 fn worker_loop(
-    model_path: String,
+    router_ctx: DitRouterCtx,
+    lazy_load: bool,
     blocks: i64,
     vram_blocks: i64,
     ram_blocks: i64,
@@ -214,7 +330,6 @@ fn worker_loop(
     };
     h3_rs::kernels::keep_pool_memory(&dev);
 
-    println!("[server_9411] Loading W4A4 DiT: {model_path}...");
     let mut mem = MemoryConfig::default();
     mem.dit_gpu_blocks = blocks;
     mem.dit_vram_blocks = if vram_blocks != -1 { vram_blocks } else { blocks };
@@ -230,43 +345,107 @@ fn worker_loop(
         H3(Dit),
         Ltx25(h3_rs::dit_ltx25::Ltx25Dit),
     }
+    struct ActiveDit {
+        canon_path: PathBuf,
+        display_name: String,
+        arch_name: String,
+        res_info: String,
+        dit: LoadedDit,
+    }
 
-    let t0 = Instant::now();
-    let arch = h3_rs::variants::detect_architecture(std::path::Path::new(&model_path))
-        .unwrap_or(h3_rs::variants::Architecture::H3);
-    let (loaded, res_info) = match arch {
-        h3_rs::variants::Architecture::Ltx25Av => {
-            let d = match h3_rs::dit_ltx25::Ltx25Dit::load(&model_path, &dev, &mem) {
-                Ok(d) => d,
-                Err(e) => {
-                    eprintln!("[server_9411] Fatal: Failed to load LTX-2.5 DiT: {e}");
-                    return;
-                }
-            };
-            let info = format!("vram:{}/ram:{}/disk:{}/total:{}", d.vram_blocks, d.ram_blocks, d.disk_blocks, d.cfg.num_layers);
-            (LoadedDit::Ltx25(d), info)
-        }
-        h3_rs::variants::Architecture::H3 => {
-            let d = match Dit::load(&model_path, &dev, &mem, None) {
-                Ok(d) => d,
-                Err(e) => {
-                    eprintln!("[server_9411] Fatal: Failed to load DiT: {e}");
-                    return;
-                }
-            };
-            let tiers = d.tiers();
-            let info = format!("vram:{}/ram:{}/disk:{}/total:{}", tiers.vram, tiers.ram, tiers.disk, d.cfg.layers);
-            (LoadedDit::H3(d), info)
-        }
+    let load_dit_into = |target_name: &str, target_path: &PathBuf| -> Result<ActiveDit> {
+        let path_str = target_path.display().to_string();
+        let t0 = Instant::now();
+        let arch = h3_rs::variants::detect_architecture(target_path)
+            .unwrap_or(h3_rs::variants::Architecture::H3);
+        let (dit, res_info, arch_name) = match arch {
+            h3_rs::variants::Architecture::Ltx25Av => {
+                let d = h3_rs::dit_ltx25::Ltx25Dit::load(&path_str, &dev, &mem)
+                    .map_err(|e| anyhow::anyhow!("Failed to load LTX-2.5 DiT: {e}"))?;
+                let info = format!("vram:{}/ram:{}/disk:{}/total:{}", d.vram_blocks, d.ram_blocks, d.disk_blocks, d.cfg.num_layers);
+                (LoadedDit::Ltx25(d), info, "Ltx25Av".to_string())
+            }
+            h3_rs::variants::Architecture::H3 => {
+                let d = Dit::load(&path_str, &dev, &mem, None)
+                    .map_err(|e| anyhow::anyhow!("Failed to load H3 DiT: {e}"))?;
+                let tiers = d.tiers();
+                let info = format!("vram:{}/ram:{}/disk:{}/total:{}", tiers.vram, tiers.ram, tiers.disk, d.cfg.layers);
+                (LoadedDit::H3(d), info, "H3".to_string())
+            }
+        };
+        println!("[server_9411] DiT loaded ({arch_name}: {path_str}) in {:.2}s, tiers: {res_info}", t0.elapsed().as_secs_f64());
+        Ok(ActiveDit {
+            canon_path: target_path.clone(),
+            display_name: target_name.to_string(),
+            arch_name,
+            res_info,
+            dit,
+        })
     };
-    println!("[server_9411] DiT loaded ({arch:?}) in {:.2}s, tiers: {res_info}", t0.elapsed().as_secs_f64());
+
+    let mut cached: Option<ActiveDit> = None;
+    if !lazy_load {
+        if let Ok((def_name, def_path)) = resolve_dit_model_path(None, &router_ctx.default_model, &router_ctx.models_dir) {
+            update_dit_state(&router_ctx, "loading", Some(def_name.clone()), Some(def_path.display().to_string()), None, None, None, false, false);
+            match load_dit_into(&def_name, &def_path) {
+                Ok(act) => {
+                    update_dit_state(&router_ctx, "ready", Some(act.display_name.clone()), Some(act.canon_path.display().to_string()), Some(act.arch_name.clone()), Some(act.res_info.clone()), None, false, false);
+                    cached = Some(act);
+                }
+                Err(e) => {
+                    eprintln!("[server_9411] Fatal startup DiT load failed: {e}");
+                    update_dit_state(&router_ctx, "unloaded", None, None, None, None, Some(format!("{e:#}")), false, false);
+                }
+            }
+        }
+    } else {
+        println!("[server_9411] --lazy-load enabled: starting with 0 MiB DiT VRAM");
+        update_dit_state(&router_ctx, "unloaded", None, None, None, None, None, false, false);
+    }
 
     while let Ok(job) = rx.recv() {
         let req = job.req;
-        println!("[server_9411] Handling sample request: latent={}, out={}, steps={}", req.latent_path, req.output_path, req.steps);
+        let target_name = job.resolved_model_name;
+        let target_path = job.resolved_model_path;
+        println!("[server_9411] Handling sample request: model={}, latent={}, out={}, steps={}", target_name, req.latent_path, req.output_path, req.steps);
 
         let t_start = Instant::now();
         let res = (|| -> Result<SampleResp> {
+            let need_load = cached.as_ref().map(|c| c.canon_path != target_path).unwrap_or(true);
+            if need_load {
+                let is_swap = cached.is_some();
+                if is_swap {
+                    let prev = cached.as_ref().map(|c| c.display_name.clone());
+                    println!("[server_9411] Hot-swapping DiT -> {} (unload-before-load)", target_path.display());
+                    update_dit_state(&router_ctx, "swapping", prev, None, None, None, None, false, false);
+                    drop(cached.take());
+                    dev.synchronize()?;
+                    h3_rs::kernels::trim_pool();
+                    if let Ok((free_b, total_b)) = h3_rs::config::vram_info() {
+                        println!("[server_9411] Post-unload VRAM: {:.2}/{:.2} GiB free", free_b as f64 / 1073741824.0, total_b as f64 / 1073741824.0);
+                    }
+                    update_dit_state(&router_ctx, "swapping", None, None, None, None, None, false, false);
+                } else {
+                    update_dit_state(&router_ctx, "loading", Some(target_name.clone()), Some(target_path.display().to_string()), None, None, None, false, false);
+                }
+                match load_dit_into(&target_name, &target_path) {
+                    Ok(act) => {
+                        update_dit_state(&router_ctx, "ready", Some(act.display_name.clone()), Some(act.canon_path.display().to_string()), Some(act.arch_name.clone()), Some(act.res_info.clone()), None, is_swap, false);
+                        cached = Some(act);
+                    }
+                    Err(e) => {
+                        cached = None;
+                        let _ = dev.synchronize();
+                        h3_rs::kernels::trim_pool();
+                        update_dit_state(&router_ctx, "unloaded", None, None, None, None, Some(format!("{e:#}")), false, false);
+                        return Err(e);
+                    }
+                }
+            }
+            let active = cached.as_ref().ok_or_else(|| anyhow::anyhow!("No active DiT loaded"))?;
+            let model_path = active.canon_path.display().to_string();
+            let res_info = active.res_info.clone();
+            let loaded = &active.dit;
             let mut f = File::open(&req.latent_path).context("Open latent file")?;
             let mut magic = [0u8; 8];
             f.read_exact(&mut magic)?;
@@ -445,6 +624,10 @@ fn worker_loop(
             }
 
             let elapsed = t_start.elapsed().as_secs_f64();
+            {
+                let mut rt = router_ctx.runtime.write().unwrap_or_else(|e| e.into_inner());
+                rt.total_requests += 1;
+            }
             Ok(SampleResp {
                 status: "success".to_string(),
                 model: model_path.clone(),
@@ -589,13 +772,51 @@ async fn handle_decode(tx: std_mpsc::Sender<DecodeJob>, body: Bytes) -> HttpResp
     }
 }
 
-async fn handle_sample(tx: std_mpsc::Sender<SampleJob>, body: Bytes) -> HttpResponse {
+async fn handle_models(ctx: DitRouterCtx) -> HttpResponse {
+    let snap = ctx.runtime.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let diff_dir = ctx.models_dir.join("diffusion_models");
+    let mut entries = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&diff_dir) {
+        let mut paths: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).filter(|p| p.is_file() && is_supported_dit_ext(p)).collect();
+        paths.sort();
+        for p in paths {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+            let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone()).display().to_string();
+            let arch = h3_rs::variants::detect_architecture(&p).map(|a| format!("{a:?}")).unwrap_or_else(|_| "Unknown".to_string());
+            let is_active = snap.active_path.as_deref() == Some(canon.as_str());
+            entries.push(serde_json::json!({
+                "name": name,
+                "path": canon,
+                "arch": arch,
+                "is_active": is_active,
+            }));
+        }
+    }
+    HttpResponse::Ok().json(&serde_json::json!({
+        "dit_status": snap.status,
+        "default_model": ctx.default_model,
+        "active_model": snap.active_model,
+        "active_path": snap.active_path,
+        "active_arch": snap.active_arch,
+        "active_tiers": snap.active_tiers,
+        "total_swaps": snap.total_swaps,
+        "aliases": ["h3", "h3-flash", "h3-pruned", "ltx25"],
+        "models": entries,
+    }))
+}
+
+async fn handle_sample(tx: std_mpsc::Sender<SampleJob>, ctx: DitRouterCtx, body: Bytes) -> HttpResponse {
     let req: SampleReq = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return HttpResponse::BadRequest().json(&serde_json::json!({"error": format!("Invalid JSON: {e}")})),
     };
+    let (resolved_model_name, resolved_model_path) = match resolve_dit_model_path(req.model.as_deref(), &ctx.default_model, &ctx.models_dir) {
+        Ok(pair) => pair,
+        Err((400, msg)) => return HttpResponse::BadRequest().json(&serde_json::json!({"error": msg})),
+        Err((_, msg)) => return HttpResponse::NotFound().json(&serde_json::json!({"error": msg})),
+    };
     let (reply, rx) = oneshot::channel();
-    if tx.send(SampleJob { req, reply }).is_err() {
+    if tx.send(SampleJob { req, resolved_model_name, resolved_model_path, reply }).is_err() {
         return HttpResponse::ServiceUnavailable().json(&serde_json::json!({"error": "Worker thread stopped"}));
     }
     match rx.await {
@@ -621,6 +842,15 @@ async fn main() -> std::io::Result<()> {
     let (tx_dit, rx_dit) = std_mpsc::channel();
     let (tx_vae, rx_vae) = std_mpsc::channel();
 
+    let router_ctx = DitRouterCtx {
+        models_dir: args.models_dir.clone(),
+        default_model: args.model.clone(),
+        runtime: Arc::new(RwLock::new(DitRuntimeState {
+            status: if is_vae { "vae".to_string() } else { "unloaded".to_string() },
+            ..Default::default()
+        })),
+    };
+
     if is_vae {
         let models_dir = args.models_dir.clone();
         let vvae = args.video_vae.clone();
@@ -632,8 +862,9 @@ async fn main() -> std::io::Result<()> {
             vae_worker_loop(models_dir, vvae, avae, vdev, adev, reserve_gb, rx_vae);
         });
     } else {
-        println!("  Accelerations: H3_ATTN={}, H3_STREAMING={}", std::env::var("H3_ATTN").unwrap_or_default(), std::env::var("H3_STREAMING").unwrap_or_default());
-        let model_path = args.model.clone();
+        println!("  Accelerations: H3_ATTN={}, H3_STREAMING={}, lazy_load={}", std::env::var("H3_ATTN").unwrap_or_default(), std::env::var("H3_STREAMING").unwrap_or_default(), args.lazy_load);
+        let rctx = router_ctx.clone();
+        let lazy_load = args.lazy_load;
         let blocks = args.blocks;
         let vram_blocks = args.vram_blocks;
         let ram_blocks = args.ram_blocks;
@@ -643,31 +874,45 @@ async fn main() -> std::io::Result<()> {
         let token_chunk = args.token_chunk;
         let mlp_chunk = args.mlp_chunk;
         std::thread::spawn(move || {
-            worker_loop(model_path, blocks, vram_blocks, ram_blocks, disk_blocks, tier_ratio, reserve_gb, token_chunk, mlp_chunk, rx_dit);
+            worker_loop(rctx, lazy_load, blocks, vram_blocks, ram_blocks, disk_blocks, tier_ratio, reserve_gb, token_chunk, mlp_chunk, rx_dit);
         });
     }
 
     let addr = format!("0.0.0.0:{}", args.port);
     let tx_dit_main = tx_dit.clone();
     let tx_vae_main = tx_vae.clone();
+    let router_main = router_ctx.clone();
 
     HttpServer::new(async move |_| {
         let txd = tx_dit_main.clone();
         let txv = tx_vae_main.clone();
         let m = mode_tag.clone();
+        let ctx_h = router_main.clone();
+        let ctx_m = router_main.clone();
+        let ctx_s = router_main.clone();
         App::new()
             .service(web::resource("/health").to(move || {
                 let m = m.clone();
+                let ctx = ctx_h.clone();
                 async move {
+                    let snap = ctx.runtime.read().unwrap_or_else(|e| e.into_inner()).clone();
                     HttpResponse::Ok().json(&serde_json::json!({
                         "status": "ok",
+                        "dit_status": snap.status,
                         "service": "fleet-dit-9411",
                         "mode": m,
-                        "backend": "pure-rust-nvrtc-w4a4"
+                        "backend": "pure-rust-nvrtc-w4a4",
+                        "default_model": ctx.default_model,
+                        "active_model": snap.active_model,
+                        "active_arch": snap.active_arch,
+                        "active_tiers": snap.active_tiers,
+                        "total_swaps": snap.total_swaps,
+                        "last_error": snap.last_error,
                     }))
                 }
             }))
-            .service(web::resource("/sample").route(web::post().to(move |body: Bytes| handle_sample(txd.clone(), body))))
+            .service(web::resource("/models").route(web::get().to(move || handle_models(ctx_m.clone()))))
+            .service(web::resource("/sample").route(web::post().to(move |body: Bytes| handle_sample(txd.clone(), ctx_s.clone(), body))))
             .service(web::resource("/decode").route(web::post().to(move |body: Bytes| handle_decode(txv.clone(), body))))
     })
     .bind(addr.as_str(), ntex::SharedCfg::new("server_9411"))?

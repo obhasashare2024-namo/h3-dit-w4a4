@@ -97,6 +97,10 @@ h3 decode out.edlat --video-vae <vvae> --audio-vae <avae> --video-device gpu --a
   - `server_9411 --port 9003 --mode vae` 默认 `--video-device cpu --audio-device cpu`（`0 MiB VRAM`），自动识别 H3 / LTX-2.5 `.edlat`，优先加载 `minimax_h3_video_vae_int8_convrot.safetensors`（`2.7 GB`），且显存 `< 9 GiB` 时自动切换 RAM→GPU 逐层流式。
   - **LTX-2.5 8s（`512x320`、193 帧 / `8.04s`、8 步）**：`9004` DiT `253.17s`（`31.65 s/step`）+ `9003` 纯 CPU RAM VideoVAE `8,358.7s` + AudioVAE `258.7s` = **`8,872.00s`**（`747,466` B，48 kHz 立体声）。
   - **单进程 `9003` 零重启热切换（`H3 INT8 ConvRot 1080p 8s -> LTX-2.5 -> H3 3s`，GPU Video + CPU Audio）**：Step 1 H3 `1920x1088` 192 帧 VideoVAE **`2,732.9s`** + AudioVAE `150.1s`（总计 `2,896.72s`，`5,182,523` B，显存峰值 ~3.8 GiB）-> Step 2 LTX-2.5 `25` 帧 **`65.41s`**（视频 `33.0s` + 音频 `31.7s`）-> Step 3 H3 `768x448` `73` 帧 **`187.05s`**（视频 `135.7s` + 音频 `49.9s`）。
+- **Pascal (`sm_61`, `cc < 75`) DiT 独立加速（`PrequantI8` + `ScaledF16`，100% 不影响 `sm_86`）**：
+  - `PrequantI8` 每层仅量化一次 `n1` 激活（`3s` 单步对比 F32 基准 `video cos=0.999995` / `audio cos=0.999974`，`nan=0`）；`ScaledF16` 在长序列（`s > 30,000`）将残差 `x` 压缩为 `1.30 GB` GPU 常驻实现 `ZERO Host DMA`（可通过 `H3_SCALED_F16_X=0` 关闭）。
+- **单端口 DiT Router 请求级热切换（`server_9411 --mode dit`，`GET /models`，`--lazy-load`）**：
+  - 支持请求级 `model` 切换（`h3`/`h3-flash`/`h3-pruned`/`ltx25`、文件名或路径；缺省固定走启动 `--model`），严格先卸载再加载（`drop` -> `dev.synchronize()` -> `trim_pool()`）。实测 `H3 768p 8s`（`313.96s`）-> `ltx25 8s`（`58.50s`）-> `H3 768p 8s`（`357.49s`）：卸载后显存精确回到 `6.91/7.92 GiB free`，往返逐比特一致（`cos=1.00000000`, `max_abs=0.0`）。
 
 ---
 

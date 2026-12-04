@@ -3393,6 +3393,128 @@ extern "C" __global__ void snake_beta(
         stf(out, okind, i, xv + (1.0f / (b + 1e-9f)) * sn * sn);
     }
 }
+
+__device__ __forceinline__ unsigned short sf16_clamp_pack(float x) {
+    if (x > 65504.0f) x = 65504.0f;
+    else if (x < -65504.0f) x = -65504.0f;
+    unsigned short h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(x));
+    return h;
+}
+
+__device__ __forceinline__ float sf16_unpack(unsigned short h) {
+    float x;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(x) : "h"(h));
+    return x;
+}
+
+__device__ __forceinline__ float sf16_max_abs(float cur, float v) {
+    float a = fabsf(v);
+    return (a == a && a > cur) ? a : cur;
+}
+
+extern "C" __global__ void scaled_f16_max_abs(
+    const float* __restrict__ inp,
+    unsigned int* __restrict__ out_max_bits,
+    unsigned long long numel
+) {
+    unsigned long long tid = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+    float local_max = 0.0f;
+    if (((unsigned long long)inp & 15ULL) == 0ULL) {
+        unsigned long long vec_n = numel >> 2;
+        const float4* inp4 = reinterpret_cast<const float4*>(inp);
+        for (unsigned long long i = tid; i < vec_n; i += stride) {
+            float4 v = inp4[i];
+            local_max = sf16_max_abs(local_max, v.x);
+            local_max = sf16_max_abs(local_max, v.y);
+            local_max = sf16_max_abs(local_max, v.z);
+            local_max = sf16_max_abs(local_max, v.w);
+        }
+        for (unsigned long long i = (vec_n << 2) + tid; i < numel; i += stride) {
+            local_max = sf16_max_abs(local_max, inp[i]);
+        }
+    } else {
+        for (unsigned long long i = tid; i < numel; i += stride) {
+            local_max = sf16_max_abs(local_max, inp[i]);
+        }
+    }
+    __shared__ float smem[256];
+    smem[threadIdx.x] = local_max;
+    __syncthreads();
+    for (unsigned int off = 128; off > 0; off >>= 1) {
+        if (threadIdx.x < off) {
+            float other = smem[threadIdx.x + off];
+            if (other > smem[threadIdx.x]) smem[threadIdx.x] = other;
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0 && smem[0] > 0.0f) {
+        atomicMax(out_max_bits, __float_as_uint(smem[0]));
+    }
+}
+
+extern "C" __global__ void scaled_f16_pack(
+    const float* __restrict__ inp,
+    unsigned short* __restrict__ out,
+    float inv_scale,
+    unsigned long long numel
+) {
+    unsigned long long tid = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+    if ((((unsigned long long)inp & 15ULL) == 0ULL) && (((unsigned long long)out & 7ULL) == 0ULL)) {
+        unsigned long long vec_n = numel >> 2;
+        const float4* inp4 = reinterpret_cast<const float4*>(inp);
+        ushort4* out4 = reinterpret_cast<ushort4*>(out);
+        for (unsigned long long i = tid; i < vec_n; i += stride) {
+            float4 v = inp4[i];
+            ushort4 h;
+            h.x = sf16_clamp_pack(v.x * inv_scale);
+            h.y = sf16_clamp_pack(v.y * inv_scale);
+            h.z = sf16_clamp_pack(v.z * inv_scale);
+            h.w = sf16_clamp_pack(v.w * inv_scale);
+            out4[i] = h;
+        }
+        for (unsigned long long i = (vec_n << 2) + tid; i < numel; i += stride) {
+            out[i] = sf16_clamp_pack(inp[i] * inv_scale);
+        }
+    } else {
+        for (unsigned long long i = tid; i < numel; i += stride) {
+            out[i] = sf16_clamp_pack(inp[i] * inv_scale);
+        }
+    }
+}
+
+extern "C" __global__ void scaled_f16_unpack(
+    const unsigned short* __restrict__ inp,
+    float* __restrict__ out,
+    float scale,
+    unsigned long long numel
+) {
+    unsigned long long tid = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+    if ((((unsigned long long)inp & 7ULL) == 0ULL) && (((unsigned long long)out & 15ULL) == 0ULL)) {
+        unsigned long long vec_n = numel >> 2;
+        const ushort4* inp4 = reinterpret_cast<const ushort4*>(inp);
+        float4* out4 = reinterpret_cast<float4*>(out);
+        for (unsigned long long i = tid; i < vec_n; i += stride) {
+            ushort4 h = inp4[i];
+            float4 v;
+            v.x = sf16_unpack(h.x) * scale;
+            v.y = sf16_unpack(h.y) * scale;
+            v.z = sf16_unpack(h.z) * scale;
+            v.w = sf16_unpack(h.w) * scale;
+            out4[i] = v;
+        }
+        for (unsigned long long i = (vec_n << 2) + tid; i < numel; i += stride) {
+            out[i] = sf16_unpack(inp[i]) * scale;
+        }
+    } else {
+        for (unsigned long long i = tid; i < numel; i += stride) {
+            out[i] = sf16_unpack(inp[i]) * scale;
+        }
+    }
+}
 "#;
 
 
@@ -4203,6 +4325,237 @@ pub fn int8_linear_ex(x: &Tensor, w: &Tensor, scale: &Tensor, bias: Option<&Tens
         out,
     };
     x.contiguous()?.apply_op2_no_bwd(&w.contiguous()?, &op)
+}
+
+/// Pre-quantized INT8 activation cache (strictly scoped to cc < 75 __dp4a reuse).
+pub struct PrequantI8 {
+    pub(crate) q: candle_core::cuda_backend::cudarc::driver::CudaSlice<u8>,
+    pub(crate) xs: candle_core::cuda_backend::cudarc::driver::CudaSlice<f32>,
+    pub m: usize,
+    pub k: usize,
+    pub rotate: bool,
+    dev: candle_core::CudaDevice,
+}
+
+/// Enable pre-quantized INT8 reuse only on Pascal/Turing cc < 75 (__dp4a), leaving sm_80+ untouched.
+pub fn can_use_prequant_i8(dev: &candle_core::Device) -> bool {
+    crate::attn8::arch_of_device(dev).map(|(_, cc)| cc < 75 && use_dp4a_gemm(cc)).unwrap_or(false)
+}
+
+/// Quantize a 2D CUDA tensor `[M, K]` once (optionally with fused ConvRot) for reuse across projections.
+pub fn quantize_i8_for_linear(x: &Tensor, rotate: bool) -> Result<PrequantI8> {
+    let x = x.contiguous()?;
+    let (m, k) = x.dims2()?;
+    if k % 4 != 0 {
+        candle_core::bail!("quantize_i8_for_linear requires k % 4 == 0, got k={k}");
+    }
+    let (storage, layout) = x.storage_and_layout();
+    let Storage::Cuda(cs) = &*storage else {
+        candle_core::bail!("quantize_i8_for_linear requires CUDA tensor");
+    };
+    let dev = cs.device().clone();
+    let cc = crate::attn8::arch_of_device(x.device()).map(|(_, c)| c).unwrap_or(0);
+    if !(cc < 75 && use_dp4a_gemm(cc)) {
+        candle_core::bail!("quantize_i8_for_linear restricted to cc < 75 (__dp4a), got cc={cc}");
+    }
+    let x_ptr = dev_ptr(cs, layout)?;
+    let xk = kind_of(x.dtype())?;
+    let (q, xs) = quant_rows_raw(&dev, x_ptr, xk, m, k, rotate)?;
+    Ok(PrequantI8 { q, xs, m, k, rotate, dev })
+}
+
+struct Int8LinearPrequant<'a> {
+    pq: &'a PrequantI8,
+    ws: Tensor,
+    bias: Option<Tensor>,
+    out: DType,
+}
+
+impl<'a> CustomOp1 for Int8LinearPrequant<'a> {
+    fn name(&self) -> &'static str { "int8_linear_prequant" }
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("int8_linear_prequant: cuda only")
+    }
+    fn cuda_fwd(&self, w: &CudaStorage, wl: &Layout) -> Result<(CudaStorage, Shape)> {
+        use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+        need_contig(wl, "int8_linear_prequant w")?;
+        let (n, k2) = wl.shape().dims2()?;
+        let (m, k) = (self.pq.m, self.pq.k);
+        if k != k2 || k % 4 != 0 || n % 4 != 0 {
+            candle_core::bail!("int8_linear_prequant: bad shapes {m}x{k} @ {n}x{k2}");
+        }
+        let dev = &self.pq.dev;
+        let stream = dev.cuda_stream();
+        let acc = unsafe { dev.alloc::<i32>(m * n)? };
+        let (qp, _g1) = self.pq.q.device_ptr(&stream);
+        let (sp, _g2) = self.pq.xs.device_ptr(&stream);
+        let (ap, _g3) = acc.device_ptr(&stream);
+        let wp = dev_ptr(w, wl)?;
+        with_cublas_stream(dev, |handle| -> Result<()> {
+            use candle_core::cuda_backend::cudarc::cublas::{result as cb_res, sys as cb_sys};
+            let (alpha, beta) = (1i32, 0i32);
+            unsafe {
+                cb_res::gemm_ex(
+                    handle,
+                    cb_sys::cublasOperation_t::CUBLAS_OP_T,
+                    cb_sys::cublasOperation_t::CUBLAS_OP_N,
+                    n as i32, m as i32, k as i32,
+                    &alpha as *const i32 as *const std::ffi::c_void,
+                    wp as *const std::ffi::c_void, cb_sys::cudaDataType::CUDA_R_8I, k as i32,
+                    qp as *const std::ffi::c_void, cb_sys::cudaDataType::CUDA_R_8I, k as i32,
+                    &beta as *const i32 as *const std::ffi::c_void,
+                    ap as *mut std::ffi::c_void, cb_sys::cudaDataType::CUDA_R_32I, n as i32,
+                    cb_sys::cublasComputeType_t::CUBLAS_COMPUTE_32I,
+                    cb_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                ).map_err(|e| candle_core::Error::Msg(format!("cublasGemmEx int8 prequant: {e:?}")))?;
+            }
+            Ok(())
+        })?;
+        let out = alloc_out(dev, self.out, m * n)?;
+        let op = out_ptr(&out)?;
+        let ep = dev.get_or_load_custom_func("int8_epilogue", MODULE, ptx_for(dev)?)?;
+        let wsp = cuda_ptr_of(&self.ws)?;
+        let per_row = (self.ws.elem_count() == n && n > 1) as i32;
+        let (bp, hb) = match &self.bias {
+            Some(t) => (cuda_ptr_of(t)?, 1i32),
+            None => (0u64, 0i32),
+        };
+        let (mu, nu, ok) = (m as u64, n as u64, kind_of(self.out)?);
+        let mut b = ep.builder();
+        b.arg(&ap).arg(&sp).arg(&wsp).arg(&per_row).arg(&bp).arg(&hb).arg(&op).arg(&ok).arg(&mu).arg(&nu);
+        let cfg = LaunchConfig { grid_dim: ((n / 4).div_ceil(256) as u32, m as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        unsafe { b.launch(cfg) }.w()?;
+        drop((_g1, _g2, _g3));
+        Ok((out, Shape::from((m, n))))
+    }
+}
+
+/// Scaled-F16 resident tensor (`half(x / scale)` + scalar `scale`), zero-NaN for cc < 75.
+pub struct ScaledF16 {
+    pub data: Tensor,
+    pub scale: f32,
+}
+
+struct ScaledF16PackOp { inv_scale: f32 }
+impl CustomOp1 for ScaledF16PackOp {
+    fn name(&self) -> &'static str { "scaled_f16_pack" }
+    fn cpu_fwd(&self, st: &CpuStorage, l: &Layout) -> Result<(CpuStorage, Shape)> {
+        let s = st.as_slice::<f32>()?;
+        let st_i = l.start_offset();
+        let n = l.shape().elem_count();
+        let inv = self.inv_scale;
+        let out: Vec<half::f16> = s[st_i..st_i + n].iter().map(|&v| half::f16::from_f32((v * inv).clamp(-65504.0, 65504.0))).collect();
+        Ok((CpuStorage::F16(out), l.shape().clone()))
+    }
+    fn cuda_fwd(&self, st: &CudaStorage, l: &Layout) -> Result<(CudaStorage, Shape)> {
+        use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+        let dev = st.device();
+        let n = l.shape().elem_count();
+        let inp_ptr = dev_ptr(st, l)?;
+        let out = alloc_out(dev, DType::F16, n)?;
+        let out_ptr = out_ptr(&out)?;
+        let func = dev.get_or_load_custom_func("scaled_f16_pack", MODULE, ptx_for(dev)?)?;
+        let blocks = (n.div_ceil(4).div_ceil(256)).clamp(1, 4096) as u32;
+        let nu = n as u64;
+        let mut b = func.builder();
+        b.arg(&inp_ptr).arg(&out_ptr).arg(&self.inv_scale).arg(&nu);
+        unsafe { b.launch(LaunchConfig { grid_dim: (blocks, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+        Ok((out, l.shape().clone()))
+    }
+}
+
+struct ScaledF16UnpackOp { scale: f32 }
+impl CustomOp1 for ScaledF16UnpackOp {
+    fn name(&self) -> &'static str { "scaled_f16_unpack" }
+    fn cpu_fwd(&self, st: &CpuStorage, l: &Layout) -> Result<(CpuStorage, Shape)> {
+        let s = st.as_slice::<half::f16>()?;
+        let st_i = l.start_offset();
+        let n = l.shape().elem_count();
+        let sc = self.scale;
+        let out: Vec<f32> = s[st_i..st_i + n].iter().map(|&h| h.to_f32() * sc).collect();
+        Ok((CpuStorage::F32(out), l.shape().clone()))
+    }
+    fn cuda_fwd(&self, st: &CudaStorage, l: &Layout) -> Result<(CudaStorage, Shape)> {
+        let dev = st.device();
+        let n = l.shape().elem_count();
+        let inp_ptr = dev_ptr(st, l)?;
+        let out = alloc_out(dev, DType::F32, n)?;
+        let out_ptr = out_ptr(&out)?;
+        let func = dev.get_or_load_custom_func("scaled_f16_unpack", MODULE, ptx_for(dev)?)?;
+        let blocks = (n.div_ceil(4).div_ceil(256)).clamp(1, 4096) as u32;
+        let nu = n as u64;
+        let mut b = func.builder();
+        b.arg(&inp_ptr).arg(&out_ptr).arg(&self.scale).arg(&nu);
+        unsafe { b.launch(LaunchConfig { grid_dim: (blocks, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+        Ok((out, l.shape().clone()))
+    }
+}
+
+/// Compress F32 tensor to ScaledF16 (`s = (max_abs / 32768.0).max(1e-6)`), halving VRAM without NaN.
+pub fn to_scaled_f16(t: &Tensor) -> Result<ScaledF16> {
+    if t.dtype() != DType::F32 {
+        candle_core::bail!("to_scaled_f16 requires F32 tensor, got {:?}", t.dtype());
+    }
+    let t = t.contiguous()?;
+    let n = t.elem_count();
+    if n == 0 {
+        return Ok(ScaledF16 { data: t.to_dtype(DType::F16)?, scale: 1.0 });
+    }
+    let max_abs: f32 = {
+        use candle_core::cuda_backend::cudarc::driver::DevicePtrMut;
+        let (storage, layout) = t.storage_and_layout();
+        match &*storage {
+            Storage::Cuda(cs) => {
+                let dev = cs.device();
+                let inp_ptr = dev_ptr(cs, layout)?;
+                let mut max_bits = dev.alloc_zeros::<u32>(1)?;
+                let func = dev.get_or_load_custom_func("scaled_f16_max_abs", MODULE, ptx_for(dev)?)?;
+                let blocks = (n.div_ceil(4).div_ceil(256)).clamp(1, 1024) as u32;
+                let nu = n as u64;
+                let stream = dev.cuda_stream();
+                {
+                    let (mp, _g) = max_bits.device_ptr_mut(&stream);
+                    let mut b = func.builder();
+                    b.arg(&inp_ptr).arg(&mp).arg(&nu);
+                    unsafe { b.launch(LaunchConfig { grid_dim: (blocks, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+                }
+                let bits = dev.clone_dtoh(&max_bits)?[0];
+                f32::from_bits(bits)
+            }
+            Storage::Cpu(cpu) => {
+                let s = cpu.as_slice::<f32>()?;
+                let st_i = layout.start_offset();
+                s[st_i..st_i + n].iter().fold(0.0f32, |acc, &v| { let a = v.abs(); if a.is_finite() && a > acc { a } else { acc } })
+            }
+            _ => candle_core::bail!("to_scaled_f16 unsupported backend"),
+        }
+    };
+    let scale = if max_abs.is_finite() { (max_abs / 32768.0f32).max(1e-6f32) } else { 1.0f32 };
+    let data = t.apply_op1_no_bwd(&ScaledF16PackOp { inv_scale: 1.0f32 / scale })?;
+    Ok(ScaledF16 { data, scale })
+}
+
+/// Unpack ScaledF16 tensor back to full F32.
+pub fn from_scaled_f16(sf: &ScaledF16) -> Result<Tensor> {
+    if sf.data.dtype() != DType::F16 {
+        candle_core::bail!("from_scaled_f16 requires F16, got {:?}", sf.data.dtype());
+    }
+    let data = sf.data.contiguous()?;
+    if data.elem_count() == 0 {
+        return data.to_dtype(DType::F32);
+    }
+    data.apply_op1_no_bwd(&ScaledF16UnpackOp { scale: sf.scale })
+}
+
+/// Execute INT8 linear projection reusing pre-quantized activation `pq` (cc < 75 only).
+pub fn int8_linear_prequant(pq: &PrequantI8, w: &Tensor, scale: &Tensor, bias: Option<&Tensor>, out: DType) -> Result<Tensor> {
+    let op = Int8LinearPrequant {
+        pq,
+        ws: scale.to_dtype(DType::F32)?.flatten_all()?.contiguous()?,
+        bias: bias.map(|b| b.to_dtype(DType::F32).and_then(|b| b.contiguous())).transpose()?,
+        out,
+    };
+    w.contiguous()?.apply_op1_no_bwd(&op)
 }
 
 /// Keep freed device memory in the stream-ordered pool instead of returning it to the driver on

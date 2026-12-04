@@ -97,6 +97,10 @@ h3 decode out.edlat --video-vae <vvae> --audio-vae <avae> --video-device gpu --a
   - `server_9411 --port 9003 --mode vae` defaults to `--video-device cpu --audio-device cpu` (`0 MiB VRAM`), auto-detects H3 vs LTX-2.5 `.edlat` latents, prefers `minimax_h3_video_vae_int8_convrot.safetensors` (`2.7 GB`), and streams H3 VideoVAE layers from RAM when free VRAM `< 9 GiB`.
   - **LTX-2.5 8s (`512x320`, 193 frames / `8.04s`, 8 steps)**: `9004` DiT `253.17s` (`31.65 s/step`) + `9003` pure CPU RAM VideoVAE `8,358.7s` + AudioVAE `258.7s` = **`8,872.00s`** (`747,466` B, 48 kHz stereo).
   - **Single-PID `9003` Zero-Restart Hot-Swap (`H3 INT8 ConvRot 1080p 8s -> LTX-2.5 -> H3 3s`, GPU Video + CPU Audio)**: Step 1 H3 `1920x1088` 192 frames VideoVAE **`2,732.9s`** + AudioVAE `150.1s` (`2,896.72s` total, `5,182,523` B, ~3.8 GiB VRAM) -> Step 2 LTX-2.5 `25` frames **`65.41s`** (`33.0s` video + `31.7s` audio) -> Step 3 H3 `768x448` `73` frames **`187.05s`** (`135.7s` video + `49.9s` audio).
+- **Pascal (`sm_61`, `cc < 75`) DiT Acceleration (`PrequantI8` + `ScaledF16`, Ampere `sm_86` untouched)**:
+  - `PrequantI8` pre-quantizes `n1` activations once per attention block (`3s` 1-step `cos=0.999995` video / `0.999974` audio vs F32 golden, `nan=0`); `ScaledF16` keeps long-sequence (`s > 30,000`) residual `x` GPU-resident at `1.30 GB` with `ZERO Host DMA` (`H3_SCALED_F16_X=0` to disable).
+- **Single-Port DiT Router Hot-Swap (`server_9411 --mode dit`, `GET /models`, `--lazy-load`)**:
+  - Supports per-request `model` switching (`h3`, `h3-flash`, `h3-pruned`, `ltx25`, filename, or full path; omitted `model` strictly defaults to startup `--model`) with unload-before-load (`drop` -> `dev.synchronize()` -> `trim_pool()`). Verified `H3 768p 8s` (`313.96s`) -> `ltx25 8s` (`58.50s`) -> `H3 768p 8s` (`357.49s`): `Post-unload VRAM 6.91/7.92 GiB free`, bit-identical round-trip (`cos=1.00000000`, `max_abs=0.0`).
 
 ---
 
