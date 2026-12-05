@@ -91,6 +91,10 @@ struct Args {
     /// DEF-413: disable automatic model loading on /sample (require POST /models/load)
     #[arg(long = "no-models-autoload", default_value_t = false)]
     no_models_autoload: bool,
+
+    /// DEF-420: validate preset directory/file offline and exit (0 = valid, non-zero = invalid)
+    #[arg(long = "check-presets")]
+    check_presets: Option<PathBuf>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -1247,6 +1251,25 @@ async fn main() -> std::io::Result<()> {
     }
     if std::env::var("H3_STREAMING").is_err() {
         std::env::set_var("H3_STREAMING", if args.streaming { "1" } else { "0" });
+    }
+    if let Some(check_path) = &args.check_presets {
+        let cfg = PresetConfig::from_path(check_path, Some(&args.models_dir))
+            .and_then(|c| {
+                c.validate_startup_quotas(args.models_max, args.lazy_load)?;
+                validate_preset_paths(&c, &args.models_dir, false)?;
+                validate_preset_paths(&c, &args.models_dir, true)?;
+                Ok(c)
+            })
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("[check-presets] FAILED: {e:#}")))?;
+        let aliases: Vec<&str> = cfg.presets.keys().map(|k| k.as_str()).collect();
+        println!(
+            "[check-presets] OK: {} presets ({}), strict_whitelist={}, hash={:#018x}",
+            cfg.presets.len(),
+            aliases.join(", "),
+            cfg.strict_whitelist,
+            cfg.content_hash
+        );
+        return Ok(());
     }
     let is_vae = args.mode.eq_ignore_ascii_case("vae");
     let mode_tag = if is_vae { "vae" } else { "dit" }.to_string();
