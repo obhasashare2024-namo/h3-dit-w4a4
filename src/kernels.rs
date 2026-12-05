@@ -489,6 +489,55 @@ extern "C" __global__ void quant_rows_i8(const void* x, int kind, signed char* q
     }
 }
 
+// DEF-418: rowwise quantization telemetry kernel: stats[0]=nan_inf_rows, stats[1]=zero_rows, stats[2]=high_crest_rows (crest > 6.2)
+extern "C" __global__ void quant_telemetry_rows(const void* x, int kind, int K, unsigned int* stats) {
+    __shared__ float sm_max[32];
+    __shared__ float sm_sq[32];
+    __shared__ unsigned int sm_nan;
+    if (threadIdx.x == 0) sm_nan = 0u;
+    __syncthreads();
+    const int r = blockIdx.x;
+    const size_t base = (size_t)r * K;
+    float mx = 0.f;
+    float sq = 0.f;
+    unsigned int local_nan = 0u;
+    for (int i = threadIdx.x; i < K; i += blockDim.x) {
+        float v = ldf(x, kind, base + i);
+        if (!isfinite(v)) {
+            local_nan = 1u;
+        } else {
+            float av = fabsf(v);
+            mx = fmaxf(mx, av);
+            sq += v * v;
+        }
+    }
+    if (local_nan) atomicOr(&sm_nan, 1u);
+    for (int o = 16; o > 0; o >>= 1) {
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o));
+        sq += __shfl_xor_sync(0xffffffff, sq, o);
+    }
+    if ((threadIdx.x & 31) == 0) {
+        sm_max[threadIdx.x >> 5] = mx;
+        sm_sq[threadIdx.x >> 5] = sq;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float g_mx = 0.f;
+        float g_sq = 0.f;
+        const int nw = blockDim.x >> 5;
+        for (int w = 0; w < nw; ++w) {
+            g_mx = fmaxf(g_mx, sm_max[w]);
+            g_sq += sm_sq[w];
+        }
+        if (sm_nan) atomicAdd(&stats[0], 1u);
+        else if (g_mx == 0.f) atomicAdd(&stats[1], 1u);
+        else {
+            float rms = sqrtf(g_sq / (float)K);
+            if (rms > 0.f && (g_mx / rms) > 6.2f) atomicAdd(&stats[2], 1u);
+        }
+    }
+}
+
 // out[m, n] = acc[m, n] * xs[m] * ws[n or 0] (+ bias[n]); grid (ceil(N/4/256), M), 4 columns per thread
 __device__ __forceinline__ void st4(void* out, int okind, size_t i, float a, float b, float c, float d) {
     if (okind == 2) {
@@ -7298,5 +7347,67 @@ mod fused_rot_policy_tests {
         assert!(!p(false, None, None));
         assert!(!p(false, None, Some(true)));
         assert!(!p(true, None, None));
+    }
+}
+
+/// Rowwise quantization health telemetry (DEF-418).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QuantTelemetry {
+    pub nan_inf_rows: u32,
+    pub zero_rows: u32,
+    pub high_crest_rows: u32,
+}
+
+pub fn inspect_quant_telemetry(x: &Tensor) -> Result<QuantTelemetry> {
+    use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+    let k = x.dim(candle_core::D::Minus1)?;
+    let rows = x.elem_count() / k;
+    let x2 = x.reshape((rows, k))?.contiguous()?;
+    let (st_guard, l) = x2.storage_and_layout();
+    let Storage::Cuda(cs) = &*st_guard else {
+        candle_core::bail!("inspect_quant_telemetry: cuda only");
+    };
+    let dev = cs.device();
+    let stream = dev.cuda_stream();
+    let stats_t = Tensor::zeros((3,), DType::U32, x.device())?;
+    let (stats_guard, stats_l) = stats_t.storage_and_layout();
+    let Storage::Cuda(stats_cs) = &*stats_guard else { unreachable!() };
+    let f = dev.get_or_load_custom_func("quant_telemetry_rows", MODULE, ptx_for(dev)?)?;
+    {
+        let xp = dev_ptr(cs, l)?;
+        let sp = dev_ptr(stats_cs, stats_l)?;
+        let kind = kind_of(x2.dtype())?;
+        let ki = k as i32;
+        let mut b = f.builder();
+        b.arg(&xp).arg(&kind).arg(&ki).arg(&sp);
+        unsafe { b.launch(LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+    }
+    drop(stats_guard);
+    let host = stats_t.to_vec1::<u32>()?;
+    Ok(QuantTelemetry { nan_inf_rows: host[0], zero_rows: host[1], high_crest_rows: host[2] })
+}
+
+#[cfg(test)]
+mod quant_telemetry_tests {
+    use super::*;
+    #[test]
+    fn test_def418_quant_telemetry_guard() -> anyhow::Result<()> {
+        let Ok(dev) = candle_core::Device::new_cuda(0) else { return Ok(()); };
+        // Row 0: normal gaussian (crest ~ 3-4), Row 1: zero row, Row 2: heavy spike (crest > 6.2), Row 3: NaN
+        let mut rows = vec![vec![0.0f32; 256]; 4];
+        for (i, v) in rows[0].iter_mut().enumerate() {
+            *v = ((i as f32) * 0.37).sin();
+        }
+        // rows[1] stays all zero
+        for (i, v) in rows[2].iter_mut().enumerate() {
+            *v = if i == 0 { 15.0 } else { 0.1 };
+        }
+        rows[3][10] = f32::NAN;
+        let t = Tensor::new(rows, &dev)?;
+        let tel = inspect_quant_telemetry(&t)?;
+        assert_eq!(tel.nan_inf_rows, 1, "expected 1 NaN row: {tel:?}");
+        assert_eq!(tel.zero_rows, 1, "expected 1 zero row: {tel:?}");
+        assert_eq!(tel.high_crest_rows, 1, "expected 1 high-crest row: {tel:?}");
+        Ok(())
     }
 }
