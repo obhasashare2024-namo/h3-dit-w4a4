@@ -212,11 +212,44 @@ fn resolve_dit_model_path(requested: Option<&str>, default_model: &str, models_d
     Err((404, format!("unknown model: {raw} (not found in {})", diffusion_dir.display())))
 }
 
+#[derive(Clone, Default)]
+struct TierOverride {
+    blocks: Option<i64>,
+    vram_blocks: Option<i64>,
+    ram_blocks: Option<i64>,
+    disk_blocks: Option<i64>,
+    tier_ratio: Option<String>,
+    offload: Option<String>,
+    reserve_gb: Option<f64>,
+    token_chunk: Option<usize>,
+    mlp_chunk: Option<usize>,
+}
+
+impl TierOverride {
+    fn from_preset(p: &ModelPreset, cli_blocks: i64) -> Option<Self> {
+        let ov = Self {
+            blocks: if cli_blocks < 0 { p.blocks } else { None },
+            vram_blocks: p.vram_blocks,
+            ram_blocks: p.ram_blocks,
+            disk_blocks: p.disk_blocks,
+            tier_ratio: p.tier_ratio.clone(),
+            offload: p.offload.clone(),
+            reserve_gb: p.reserve_gb,
+            token_chunk: p.token_chunk,
+            mlp_chunk: p.mlp_chunk,
+        };
+        if ov.blocks.is_some() || ov.vram_blocks.is_some() || ov.ram_blocks.is_some()
+            || ov.disk_blocks.is_some() || ov.tier_ratio.is_some() || ov.offload.is_some()
+            || ov.reserve_gb.is_some() || ov.token_chunk.is_some() || ov.mlp_chunk.is_some()
+        { Some(ov) } else { None }
+    }
+}
+
 struct SampleJob {
     req: SampleReq,
     resolved_model_name: String,
     resolved_model_path: PathBuf,
-    blocks_override: Option<i64>,
+    blocks_override: Option<TierOverride>,
     require_loaded: bool,
     reply: oneshot::Sender<Result<SampleResp>>,
 }
@@ -233,7 +266,7 @@ enum DitCmd {
     Load {
         model_name: String,
         model_path: PathBuf,
-        blocks_override: Option<i64>,
+        blocks_override: Option<TierOverride>,
         reply: oneshot::Sender<Result<ModelOpOk>>,
     },
     Unload {
@@ -402,13 +435,28 @@ fn worker_loop(
         dit: LoadedDit,
     }
 
-    let load_dit_into = |target_name: &str, target_path: &PathBuf, blocks_ov: Option<i64>| -> Result<ActiveDit> {
+    let load_dit_into = |target_name: &str, target_path: &PathBuf, tier_ov: Option<TierOverride>| -> Result<ActiveDit> {
         let path_str = target_path.display().to_string();
         let t0 = Instant::now();
         let mut eff_mem = mem.clone();
-        if let Some(b) = blocks_ov {
-            eff_mem.dit_gpu_blocks = b;
-            eff_mem.dit_vram_blocks = if vram_blocks != -1 { vram_blocks } else { b };
+        if let Some(ov) = tier_ov {
+            if let Some(b) = ov.blocks {
+                eff_mem.dit_gpu_blocks = b;
+                eff_mem.dit_vram_blocks = if vram_blocks != -1 { vram_blocks } else { b };
+            }
+            if let Some(vb) = ov.vram_blocks { eff_mem.dit_vram_blocks = vb; }
+            if let Some(rb) = ov.ram_blocks { eff_mem.dit_ram_blocks = rb; }
+            if let Some(db) = ov.disk_blocks { eff_mem.dit_disk_blocks = db; }
+            if let Some(tr) = ov.tier_ratio { eff_mem.tier_ratio = Some(tr); }
+            if let Some(of) = ov.offload {
+                eff_mem.offload = match of.as_str() {
+                    "ram" => h3_rs::weights::Placement::Ram,
+                    _ => h3_rs::weights::Placement::Disk,
+                };
+            }
+            if let Some(rg) = ov.reserve_gb { eff_mem.reserve_gb = rg; }
+            if let Some(tc) = ov.token_chunk { eff_mem.token_chunk = tc; }
+            if let Some(mc) = ov.mlp_chunk { eff_mem.mlp_chunk = mc; }
         }
         let arch = h3_rs::variants::detect_architecture(target_path)
             .unwrap_or(h3_rs::variants::Architecture::H3);
@@ -871,11 +919,19 @@ fn vae_worker_loop(
     }
 }
 
-async fn handle_decode(tx: std_mpsc::Sender<DecodeJob>, body: Bytes) -> HttpResponse {
-    let req: DecodeReq = match serde_json::from_slice(&body) {
+async fn handle_decode(tx: std_mpsc::Sender<DecodeJob>, ctx: DitRouterCtx, body: Bytes) -> HttpResponse {
+    let mut req: DecodeReq = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return HttpResponse::BadRequest().json(&serde_json::json!({"error": format!("Invalid JSON: {e}")})),
     };
+    if let Some(cfg) = &ctx.preset {
+        if let Ok(p) = cfg.resolve_request("vae", req.dit_hint.as_deref()) {
+            if req.video_vae.is_none() { req.video_vae = p.video_vae.clone(); }
+            if req.audio_vae.is_none() { req.audio_vae = p.audio_vae.clone(); }
+            if req.video_device.is_none() { req.video_device = p.video_device.clone(); }
+            if req.audio_device.is_none() { req.audio_device = p.audio_device.clone(); }
+        }
+    }
     let (reply, rx) = oneshot::channel();
     if tx.send(DecodeJob { req, reply }).is_err() {
         return HttpResponse::ServiceUnavailable().json(&serde_json::json!({"error": "VAE worker stopped"}));
@@ -918,8 +974,8 @@ fn resolve_preset_target<'a>(
     Ok((p, path))
 }
 
-fn blocks_override_for(ctx: &DitRouterCtx, p: &ModelPreset) -> Option<i64> {
-    if ctx.cli_blocks < 0 { p.blocks } else { None }
+fn blocks_override_for(ctx: &DitRouterCtx, p: &ModelPreset) -> Option<TierOverride> {
+    TierOverride::from_preset(p, ctx.cli_blocks)
 }
 
 async fn handle_models(ctx: DitRouterCtx) -> HttpResponse {
@@ -1096,14 +1152,23 @@ async fn main() -> std::io::Result<()> {
             if !is_vae && args.models_max != 1 {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("--models-max {} not supported yet (single-slot worker); use 1", args.models_max)));
             }
-            let cfg = PresetConfig::from_file(p, Some(&args.models_dir))
+            let cfg = PresetConfig::from_path(p, Some(&args.models_dir))
                 .and_then(|c| { c.validate_startup_quotas(args.models_max, args.lazy_load)?; Ok(c) })
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{e:#}")))?;
             let root = cfg.models_dir.as_deref().unwrap_or(&args.models_dir);
             for pr in cfg.presets.values() {
                 if !is_vae && pr.modes.iter().any(|m| m.eq_ignore_ascii_case("dit")) {
-                    let rel = pr.model.as_deref().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("[{}] missing model", pr.alias)))?;
-                    resolve_safe_path(root, rel).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("[{}] model: {e:#}", pr.alias)))?;
+                    if let Some(rel) = pr.model.as_deref() {
+                        resolve_safe_path(root, rel).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("[{}] model: {e:#}", pr.alias)))?;
+                    }
+                }
+                if is_vae && pr.modes.iter().any(|m| m.eq_ignore_ascii_case("vae")) {
+                    if let Some(rel) = pr.video_vae.as_deref() {
+                        resolve_safe_path(root, rel).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("[{}] video_vae: {e:#}", pr.alias)))?;
+                    }
+                    if let Some(rel) = pr.audio_vae.as_deref() {
+                        resolve_safe_path(root, rel).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("[{}] audio_vae: {e:#}", pr.alias)))?;
+                    }
                 }
             }
             Some(Arc::new(cfg))
@@ -1169,6 +1234,7 @@ async fn main() -> std::io::Result<()> {
         let ctx_s = router_main.clone();
         let ctx_l = router_main.clone();
         let ctx_u = router_main.clone();
+        let ctx_d = router_main.clone();
         App::new()
             .service(web::resource("/health").to(move || {
                 let m = m.clone();
@@ -1194,7 +1260,7 @@ async fn main() -> std::io::Result<()> {
             .service(web::resource("/models/load").route(web::post().to(move |body: Bytes| handle_model_load(txd_l.clone(), ctx_l.clone(), body))))
             .service(web::resource("/models/unload").route(web::post().to(move |body: Bytes| handle_model_unload(txd_u.clone(), ctx_u.clone(), body))))
             .service(web::resource("/sample").route(web::post().to(move |body: Bytes| handle_sample(txd.clone(), ctx_s.clone(), body))))
-            .service(web::resource("/decode").route(web::post().to(move |body: Bytes| handle_decode(txv.clone(), body))))
+            .service(web::resource("/decode").route(web::post().to(move |body: Bytes| handle_decode(txv.clone(), ctx_d.clone(), body))))
     })
     .bind(addr.as_str(), ntex::SharedCfg::new("server_9411"))?
     .workers(1)
