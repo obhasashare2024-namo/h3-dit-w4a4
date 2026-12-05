@@ -1270,7 +1270,7 @@ impl Dit {
         let n1_pq = if qkv.loras.is_empty() && crate::kernels::can_use_prequant_i8(&self.dev) && crate::weights::int8_enabled() {
             if let crate::weights::QFormat::Int8 { convrot } = qkv.fmt {
                 let k_in = n1.dim(1)?;
-                let fuse = convrot.map(|g| crate::kernels::can_fuse_rotation(k_in, g)).unwrap_or(false);
+                let fuse = convrot.map(|g| crate::kernels::can_fuse_rotation_dev(&self.dev, k_in, g)).unwrap_or(false);
                 let (free_vram_pq, _) = crate::config::vram_info().unwrap_or((0, 0));
                 if (convrot.is_none() || fuse) && free_vram_pq > n1.elem_count() + 1_200_000_000 {
                     Some(crate::kernels::quantize_i8_for_linear(&n1, fuse)?)

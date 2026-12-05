@@ -208,6 +208,9 @@ pub fn act1d(x: &Tensor, fu: &Tensor, fd: &Tensor, la: &Tensor, lb: &Tensor) -> 
 pub fn can_fuse_rotation(_: usize, _: usize) -> bool {
     false
 }
+pub fn can_fuse_rotation_dev(_: &candle_core::Device, _: usize, _: usize) -> bool {
+    false
+}
 pub fn int8_linear(
     x: &Tensor,
     w: &Tensor,

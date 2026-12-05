@@ -1462,7 +1462,7 @@ impl QLinear {
         if let Some(pq) = pq {
             if self.loras.is_empty() && kernels::can_use_prequant_i8(x.device()) && int8_enabled() {
                 if let QFormat::Int8 { convrot } = self.fmt {
-                    let fuse = convrot.map(|g| kernels::can_fuse_rotation(pq.k, g)).unwrap_or(false);
+                    let fuse = convrot.map(|g| kernels::can_fuse_rotation_dev(x.device(), pq.k, g)).unwrap_or(false);
                     if (convrot.is_none() || fuse) && pq.rotate == fuse && x.dims2().map(|(m, k)| m == pq.m && k == pq.k).unwrap_or(false) {
                         let scale = self.scale.as_ref().unwrap().get(x.device())?;
                         return Ok(kernels::int8_linear_prequant(pq, &raw.w, &scale, self.bias.as_ref(), x.dtype())?);
@@ -1508,7 +1508,7 @@ impl QLinear {
                 let rows = x.elem_count() / k;
                 let x2 = x.reshape((rows, k))?;
                 let dev = x.device();
-                let fuse = matches!(self.fmt, QFormat::Int8 { convrot: Some(g) } | QFormat::AsymW4A8 { convrot: Some(g), .. } | QFormat::SymW4A4 { convrot: Some(g), .. } | QFormat::AmpereW4A8Preswizzled { convrot: Some(g), .. } if kernels::can_fuse_rotation(k, g));
+                let fuse = matches!(self.fmt, QFormat::Int8 { convrot: Some(g) } | QFormat::AsymW4A8 { convrot: Some(g), .. } | QFormat::SymW4A4 { convrot: Some(g), .. } | QFormat::AmpereW4A8Preswizzled { convrot: Some(g), .. } if kernels::can_fuse_rotation_dev(dev, k, g));
                 let xr = crate::dit::prof::time("  rotate", dev, || match self.fmt {
                     QFormat::Int8 { convrot: Some(g) } | QFormat::AsymW4A8 { convrot: Some(g), .. } | QFormat::AmpereW4A8Preswizzled { convrot: Some(g), .. } if !fuse => rotate_activation(&x2, g),
                     _ => Ok(x2),
@@ -1694,7 +1694,7 @@ impl QLinear {
             let n = chunk.min(rows - start);
             let xc = x2.narrow(0, start, n)?;
             let dev = x.device();
-            let fuse = matches!(self.fmt, QFormat::Int8 { convrot: Some(g) } | QFormat::AsymW4A8 { convrot: Some(g), .. } | QFormat::SymW4A4 { convrot: Some(g), .. } | QFormat::AmpereW4A8Preswizzled { convrot: Some(g), .. } if kernels::can_fuse_rotation(k, g));
+            let fuse = matches!(self.fmt, QFormat::Int8 { convrot: Some(g) } | QFormat::AsymW4A8 { convrot: Some(g), .. } | QFormat::SymW4A4 { convrot: Some(g), .. } | QFormat::AmpereW4A8Preswizzled { convrot: Some(g), .. } if kernels::can_fuse_rotation_dev(dev, k, g));
             let xr = crate::dit::prof::time("  rotate", dev, || match self.fmt {
                 QFormat::Int8 { convrot: Some(g) } | QFormat::AsymW4A8 { convrot: Some(g), .. } | QFormat::AmpereW4A8Preswizzled { convrot: Some(g), .. } if !fuse => rotate_activation(&xc, g),
                 _ => Ok(xc.clone()),

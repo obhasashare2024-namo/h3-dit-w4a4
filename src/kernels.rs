@@ -4309,9 +4309,39 @@ pub fn int8_linear(x: &Tensor, w: &Tensor, scale: &Tensor, bias: Option<&Tensor>
 /// Whether [`int8_linear_ex`] can fuse the ConvRot rotation for an input width.
 /// Off by default: the block-per-row butterfly is slower than the separate rotation GEMM on
 /// RTX 4090 (`H3_FUSED_ROT=1` to try it).
+#[inline]
+fn fuse_rotation_shape_ok(k: usize, group: usize) -> bool {
+    group == 256 && k % 256 == 0 && k / 256 <= 64
+}
+
+fn fused_rot_override() -> Option<bool> {
+    static OV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *OV.get_or_init(|| match std::env::var("H3_FUSED_ROT").ok().as_deref().map(str::trim) {
+        Some("1") | Some("true") | Some("on") => Some(true),
+        Some("0") | Some("false") | Some("off") => Some(false),
+        _ => None,
+    })
+}
+
+pub(crate) fn fused_rot_policy(is_cuda: bool, cc: Option<i32>, ov: Option<bool>) -> bool {
+    match ov {
+        Some(v) => v && is_cuda,
+        None => is_cuda && cc.map_or(false, |c| c < 75 && use_dp4a_gemm(c)),
+    }
+}
+
 pub fn can_fuse_rotation(k: usize, group: usize) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("H3_FUSED_ROT").is_ok_and(|v| v == "1")) && group == 256 && k % 256 == 0 && k / 256 <= 64
+    fuse_rotation_shape_ok(k, group) && fused_rot_override().unwrap_or(false)
+}
+
+/// Device-aware ConvRot fusion: auto-enabled on Pascal/Turing cc < 75 (sm_61), off by default on sm_75+.
+pub fn can_fuse_rotation_dev(dev: &candle_core::Device, k: usize, group: usize) -> bool {
+    if !fuse_rotation_shape_ok(k, group) {
+        return false;
+    }
+    let is_cuda = dev.is_cuda();
+    let cc = if is_cuda { crate::attn8::arch_of_device(dev).map(|(_, c)| c) } else { None };
+    fused_rot_policy(is_cuda, cc, fused_rot_override())
 }
 
 /// [`int8_linear`], optionally rotating activations (ConvRot, group 256) inside the quantizer and
@@ -7096,5 +7126,21 @@ mod int8_dp4a_tests {
             println!("[int8_dp4a bench M={} K={} N={}] f32_cublas={:.2}ms int8_dp4a={:.2}ms speedup={:.2}x", m, k, n, f32_ms, dp4a_ms, f32_ms / dp4a_ms);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod fused_rot_policy_tests {
+    use super::fused_rot_policy as p;
+    #[test]
+    fn matrix() {
+        assert!(p(true, Some(61), None));
+        assert!(!p(true, Some(75), None));
+        assert!(!p(true, Some(86), None));
+        assert!(!p(true, Some(61), Some(false)));
+        assert!(p(true, Some(86), Some(true)));
+        assert!(!p(false, None, None));
+        assert!(!p(false, None, Some(true)));
+        assert!(!p(true, None, None));
     }
 }
