@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -151,6 +151,8 @@ struct DitRouterCtx {
     preset_source: Option<PathBuf>,
     preset_generation: Arc<AtomicU64>,
     reload_lock: Arc<tokio::sync::Mutex<()>>,
+    registry_lock: Arc<tokio::sync::Mutex<()>>,
+    inflight_samples: Arc<AtomicUsize>,
     is_vae: bool,
     models_max: usize,
     models_autoload: bool,
@@ -160,6 +162,13 @@ struct DitRouterCtx {
 impl DitRouterCtx {
     fn preset_snapshot(&self) -> Option<Arc<PresetConfig>> {
         self.preset.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+struct InflightGuard(Arc<AtomicUsize>);
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1101,6 +1110,8 @@ async fn handle_sample(tx: std_mpsc::Sender<DitCmd>, ctx: DitRouterCtx, body: By
             Err((_, msg)) => return HttpResponse::NotFound().json(&serde_json::json!({"error": msg})),
         }
     };
+    ctx.inflight_samples.fetch_add(1, Ordering::SeqCst);
+    let _inflight_guard = InflightGuard(ctx.inflight_samples.clone());
     let (reply, rx) = oneshot::channel();
     let job = SampleJob { req, resolved_model_name, resolved_model_path, blocks_override, require_loaded, reply };
     if tx.send(DitCmd::Sample(job)).is_err() {
@@ -1131,6 +1142,7 @@ async fn handle_model_load(tx: std_mpsc::Sender<DitCmd>, ctx: DitRouterCtx, body
         return json_err(ntex::http::StatusCode::NOT_FOUND, "model management requires --models-preset");
     };
     let cfg = cfg_arc.as_ref();
+    let _reg_guard = ctx.registry_lock.lock().await;
     let op = match parse_model_op(&body) { Ok(v) => v, Err(r) => return r };
     let (p, path) = match resolve_preset_target(&ctx, cfg, op.model.as_deref()) {
         Ok(v) => v,
@@ -1152,6 +1164,10 @@ async fn handle_model_unload(tx: std_mpsc::Sender<DitCmd>, ctx: DitRouterCtx, bo
         return json_err(ntex::http::StatusCode::NOT_FOUND, "model management requires --models-preset");
     };
     let cfg = cfg_arc.as_ref();
+    let _reg_guard = ctx.registry_lock.lock().await;
+    if ctx.inflight_samples.load(Ordering::SeqCst) > 0 {
+        return json_err(ntex::http::StatusCode::CONFLICT, "model has inflight /sample requests; retry unload after completion");
+    }
     let op = match parse_model_op(&body) { Ok(v) => v, Err(r) => return r };
     let only_if_path = match op.model.as_deref() {
         Some(alias) => match resolve_preset_target(&ctx, cfg, Some(alias)) {
@@ -1321,6 +1337,8 @@ async fn main() -> std::io::Result<()> {
         preset_source: args.models_preset.clone(),
         preset_generation: Arc::new(AtomicU64::new(if preset.is_some() { 1 } else { 0 })),
         reload_lock: Arc::new(tokio::sync::Mutex::new(())),
+        registry_lock: Arc::new(tokio::sync::Mutex::new(())),
+        inflight_samples: Arc::new(AtomicUsize::new(0)),
         is_vae,
         models_max: args.models_max,
         models_autoload: !args.no_models_autoload,
@@ -1389,6 +1407,8 @@ async fn main() -> std::io::Result<()> {
                         "active_arch": snap.active_arch,
                         "active_tiers": snap.active_tiers,
                         "total_swaps": snap.total_swaps,
+                        "inflight_samples": ctx.inflight_samples.load(Ordering::SeqCst),
+                        "preset_generation": ctx.preset_generation.load(Ordering::SeqCst),
                         "last_error": snap.last_error,
                     }))
                 }
