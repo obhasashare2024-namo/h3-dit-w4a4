@@ -114,6 +114,8 @@ h3 decode out.edlat --video-vae <vvae> --audio-vae <avae> --video-device gpu --a
 | `e2e_ltx25_9004.mp4` | LTX-2.5 `Q4_K_M`（8 步，GPU VideoVAE） | `512x320` / 25 帧（`1.04s`） | `57.53s`（`7.19 s/step`） | `39.9s` (GPU) | `31.6s` (CPU) | `129.03s` |
 | `e2e_ltx25_hotswap_back.mp4` | `9003` 热切换第 2 步（GPU VideoVAE） | `512x320` / 25 帧（`1.04s`） | *（复用 `.edlat`）* | `33.0s` (GPU) | `31.7s` (CPU) | `65.41s` *（仅 VAE）* |
 | `e2e_ltx25_8s_9003.mp4` | LTX-2.5 `Q4_K_M`（8 步，`9003` 纯 CPU VAE） | `512x320` / 193 帧（`8.04s`） | `253.17s`（`31.65 s/step`） | `8,358.7s` (CPU) | `258.7s` (CPU) | `8,872.00s` |
+| `e2e_h3_448p_8s_cmp.mp4` | H3 `int8_convrot`（6 步，GPU+CPU 并行 VAE） | `768x448` / 226 帧（`9.42s`） | `1,785.13s`（`297.52 s/step`） | `432.0s` *（并行，原顺序 `632.35s`）* | *（已并行隐藏）* | `2,217.13s` |
+| `e2e_ltx25_8s_cmp.mp4` | LTX-2.5 `Q4_K_M`（8 步，`DEF-410` GPU 分块8 + 并行 VAE） | `512x320` / 193 帧（`8.04s`） | `276.14s`（`34.52 s/step`） | `859.0s` (GPU，较 CPU **9.73x**) | `407.1s` *（已隐藏）* | `1,136.72s` |
 
 ### DiT Router（`--mode dit`）与统一 VAE（`--mode vae`）详细使用说明
 

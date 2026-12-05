@@ -751,6 +751,7 @@ fn vae_worker_loop(
         })();
         if let Err(ref e) = res {
             eprintln!("[server_9411/vae] Decode FAILED: {e:?}");
+            h3_rs::kernels::trim_pool();
         }
         let _ = job.reply.send(res);
     }

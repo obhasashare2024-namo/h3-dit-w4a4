@@ -966,11 +966,45 @@ impl NaAttn3d {
         let k_all = if ks.len() == 1 { ks.pop().unwrap() } else { Tensor::cat(&ks, 1)? };
         let v_all = if vs.len() == 1 { vs.pop().unwrap() } else { Tensor::cat(&vs, 1)? };
 
-        let att = kernels::na3d_fwd(&q_all, &k_all, &v_all, self.kernel, (false, false, false), 1.0)?;
-        drop(q_all);
-        drop(k_all);
-        drop(v_all);
-        let att = att.reshape((b, t, h, w, self.dim))?;
+        let kernel_t = self.kernel.0;
+        let halo = kernel_t / 2;
+        let na_chunk_t: usize = std::env::var("H3_LTX25_VAE_CHUNK_T").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+        let att = if dev.is_cuda() && t > na_chunk_t + 2 * halo {
+            let q_cpu = q_all.to_device(&Device::Cpu)?;
+            let k_cpu = k_all.to_device(&Device::Cpu)?;
+            let v_cpu = v_all.to_device(&Device::Cpu)?;
+            drop(q_all);
+            drop(k_all);
+            drop(v_all);
+            crate::kernels::trim_pool();
+            let mut att_chunks = Vec::with_capacity(t.div_ceil(na_chunk_t));
+            let mut cs = 0usize;
+            while cs < t {
+                let ce = (cs + na_chunk_t).min(t);
+                let mut hs = cs.saturating_sub(halo);
+                let mut he = (ce + halo).min(t);
+                if hs == 0 { he = he.max(kernel_t.min(t)); }
+                if he == t { hs = hs.min(t.saturating_sub(kernel_t)); }
+                let hlen = he - hs;
+                let a_cpu = {
+                    let qc = q_cpu.narrow(1, hs, hlen)?.contiguous()?.to_device(dev)?;
+                    let kc = k_cpu.narrow(1, hs, hlen)?.contiguous()?.to_device(dev)?;
+                    let vc = v_cpu.narrow(1, hs, hlen)?.contiguous()?.to_device(dev)?;
+                    let ac = kernels::na3d_fwd(&qc, &kc, &vc, self.kernel, (false, false, false), 1.0)?;
+                    ac.narrow(1, cs - hs, ce - cs)?.contiguous()?.to_device(&Device::Cpu)?
+                };
+                crate::kernels::trim_pool();
+                att_chunks.push(a_cpu);
+                cs += na_chunk_t;
+            }
+            Tensor::cat(&att_chunks, 1)?.to_device(dev)?.reshape((b, t, h, w, self.dim))?
+        } else {
+            let att = kernels::na3d_fwd(&q_all, &k_all, &v_all, self.kernel, (false, false, false), 1.0)?;
+            drop(q_all);
+            drop(k_all);
+            drop(v_all);
+            att.reshape((b, t, h, w, self.dim))?
+        };
 
         let mut outs = Vec::new();
         let mut t1 = 0usize;
@@ -1128,18 +1162,24 @@ impl LinearPixelShuffleUpsample {
     fn fwd(&self, x: &Tensor, drop_leading_frame: bool) -> Result<Tensor> {
         let (b, t, h, w, in_c) = x.dims5()?;
         let (p1, p2, p3) = self.stride;
+        let out_elems = b * t * p1 * h * p2 * w * p3 * self.out_channels;
+        let offload_cpu = x.device().is_cuda() && out_elems > 256_000_000;
         let chunk = (65536usize / (h * w).max(1)).max(1).min(t);
         let mut outs = Vec::new();
         let mut t0 = 0usize;
         while t0 < t {
             let tc = chunk.min(t - t0);
-            let sl = x.narrow(1, t0, tc)?.reshape((b * tc * h * w, in_c))?;
-            let pr = self.proj.forward(&sl)?;
-            let sh = pr
-                .reshape(&[b, tc, h, w, self.out_channels, p1, p2, p3][..])?
-                .permute(vec![0, 1, 5, 2, 6, 3, 7, 4])?
-                .contiguous()?
-                .reshape((b, tc * p1, h * p2, w * p3, self.out_channels))?;
+            let sh = {
+                let sl = x.narrow(1, t0, tc)?.reshape((b * tc * h * w, in_c))?;
+                let pr = self.proj.forward(&sl)?;
+                let sh = pr
+                    .reshape(&[b, tc, h, w, self.out_channels, p1, p2, p3][..])?
+                    .permute(vec![0, 1, 5, 2, 6, 3, 7, 4])?
+                    .contiguous()?
+                    .reshape((b, tc * p1, h * p2, w * p3, self.out_channels))?;
+                if offload_cpu { sh.to_device(&Device::Cpu)? } else { sh }
+            };
+            if offload_cpu { crate::kernels::trim_pool(); }
             outs.push(sh);
             t0 += tc;
         }
@@ -1360,7 +1400,7 @@ impl Ltx25VideoVae {
             Placement::Gpu
         } else if mem.vae_resident {
             let (free, _) = crate::config::vram_info().unwrap_or((0, 0));
-            if free >= (3u64 << 30) as usize { Placement::Gpu } else { Placement::Ram }
+            if free >= (9u64 << 30) as usize { Placement::Gpu } else { Placement::Ram }
         } else {
             mem.offload
         };
@@ -1384,7 +1424,8 @@ impl Ltx25VideoVae {
         for bi in 0..8 {
             diff_blocks.push(NaDiffBlock::load(f, &format!("decoder.diff_blocks.{bi}"), 256, (11, 11, 11), place, dev)?);
         }
-        let encoder = if f.has("encoder.conv_in.conv.weight") {
+        let load_enc = std::env::var("H3_LTX25_LOAD_ENC").map(|v| v == "1").unwrap_or(false);
+        let encoder = if load_enc && f.has("encoder.conv_in.conv.weight") {
             Some(Ltx25VideoEncoder::load(f, dev)?)
         } else {
             None
@@ -1432,31 +1473,69 @@ impl Ltx25VideoVae {
             .forward(&x.reshape((b * t_pad * h_z * w_z, 128))?)?
             .reshape((b, t_pad, h_z, w_z, 2048))?;
 
+        let det_chunk_t: usize = std::env::var("H3_LTX25_VAE_CHUNK_T").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
         for si in 0..4 {
             let (_, tc, hc, wc, _) = x.dims5()?;
-            let rope = na_rope_tables(tc, hc, wc, 64, 10000.0, &self.dev)?;
-            for blk in &self.det_stages[si] {
-                x = blk.fwd(&x, (&rope.0, &rope.1))?;
+            log::info(&format!("LTX-2.5 VideoVAE stage {} start: t={} h={} w={} free={:.2}GB", si, tc, hc, wc, crate::config::vram_info().map(|(f,_)| f as f64 / 1e9).unwrap_or(0.0)));
+            if self.dev.is_cuda() && tc > det_chunk_t {
+                let mut x_cpu = x.to_device(&Device::Cpu)?;
+                drop(x);
+                crate::kernels::trim_pool();
+                let rope_cpu = na_rope_tables(tc, hc, wc, 64, 10000.0, &Device::Cpu)?;
+                let kt = 3usize;
+                let halo = 1usize;
+                for blk in &self.det_stages[si] {
+                    let mut next_chunks = Vec::with_capacity(tc.div_ceil(det_chunk_t));
+                    let mut cs = 0usize;
+                    while cs < tc {
+                        let ce = (cs + det_chunk_t).min(tc);
+                        let mut hs = cs.saturating_sub(halo);
+                        let mut he = (ce + halo).min(tc);
+                        if hs == 0 { he = he.max(kt.min(tc)); }
+                        if he == tc { hs = hs.min(tc.saturating_sub(kt)); }
+                        let hlen = he - hs;
+                        let valid_cpu = {
+                            let xc = x_cpu.narrow(1, hs, hlen)?.contiguous()?.to_device(&self.dev)?;
+                            let r0 = rope_cpu.0.narrow(1, hs * hc * wc, hlen * hc * wc)?.contiguous()?.to_device(&self.dev)?;
+                            let r1 = rope_cpu.1.narrow(1, hs * hc * wc, hlen * hc * wc)?.contiguous()?.to_device(&self.dev)?;
+                            let out_c = blk.fwd(&xc, (&r0, &r1))?;
+                            out_c.narrow(1, cs - hs, ce - cs)?.contiguous()?.to_device(&Device::Cpu)?
+                        };
+                        crate::kernels::trim_pool();
+                        next_chunks.push(valid_cpu);
+                        cs += det_chunk_t;
+                    }
+                    x_cpu = Tensor::cat(&next_chunks, 1)?;
+                }
+                drop(rope_cpu);
+                // Chunked upsample on GPU -> CPU (and back to GPU only if si < 3)
+                let mut up_chunks = Vec::with_capacity(tc.div_ceil(det_chunk_t));
+                let mut cs = 0usize;
+                while cs < tc {
+                    let ce = (cs + det_chunk_t).min(tc);
+                    let up_c = {
+                        let xc = x_cpu.narrow(1, cs, ce - cs)?.contiguous()?.to_device(&self.dev)?;
+                        let drop_lead = cs == 0;
+                        self.upsamples[si].fwd(&xc, drop_lead)?.to_device(&Device::Cpu)?
+                    };
+                    crate::kernels::trim_pool();
+                    up_chunks.push(up_c);
+                    cs += det_chunk_t;
+                }
+                drop(x_cpu);
+                let x_up_cpu = Tensor::cat(&up_chunks, 1)?;
+                x = if si < 3 { x_up_cpu.to_device(&self.dev)? } else { x_up_cpu };
+            } else {
+                let rope = na_rope_tables(tc, hc, wc, 64, 10000.0, &self.dev)?;
+                for blk in &self.det_stages[si] {
+                    x = blk.fwd(&x, (&rope.0, &rope.1))?;
+                }
+                x = self.upsamples[si].fwd(&x, true)?;
             }
-            x = self.upsamples[si].fwd(&x, true)?;
         }
         let ctx_len = x.dim(1)?;
         let context = x.narrow(1, 0, ctx_len - pad_n * 8)?.contiguous()?; // [B, T5, H5, W5, 256]
         let (_, t5, h5, w5, c5) = context.dims5()?;
-
-        // Stage 5 single-step x0 diffusion
-        let x_t = match x_t_noise {
-            Some(noise) => noise.to_device(&self.dev)?.to_dtype(DType::F32)?,
-            None => {
-                let mut gen = crate::rng::TorchGen::new(0);
-                gen.randn_tensor(&[b, 3, t5, h5 * 4, w5 * 4], &self.dev)?
-            }
-        };
-        let x_t_pat = patchify_hw4(&x_t)?.permute((0, 2, 3, 4, 1))?.contiguous()?;
-        let mut dx = self
-            .conv_in_x_t
-            .forward(&x_t_pat.reshape((b * t5 * h5 * w5, 48))?)?
-            .reshape((b, t5, h5, w5, c5))?;
 
         // t_embedder(1000.0)
         let log_max = 10000.0f64.ln();
@@ -1473,19 +1552,133 @@ impl Ltx25VideoVae {
             .map(|i| sh.narrow(1, i * c5, c5).and_then(|t| t.reshape((1, 1, 1, 1, c5))))
             .collect::<candle_core::Result<Vec<_>>>()?;
 
-        let rope5 = na_rope_tables(t5, h5, w5, 64, 10000.0, &self.dev)?;
-        for blk in &self.diff_blocks {
-            dx = blk.fwd(&dx, &context, &modulation, (&rope5.0, &rope5.1))?;
+        let chunk_t: usize = std::env::var("H3_LTX25_VAE_CHUNK_T")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8);
+        let use_chunking = self.dev.is_cuda() && t5 > chunk_t;
+
+        if !use_chunking {
+            let x_t = match x_t_noise {
+                Some(noise) => noise.to_device(&self.dev)?.to_dtype(DType::F32)?,
+                None => {
+                    let mut gen = crate::rng::TorchGen::new(0);
+                    gen.randn_tensor(&[b, 3, t5, h5 * 4, w5 * 4], &self.dev)?
+                }
+            };
+            let x_t_pat = patchify_hw4(&x_t)?.permute((0, 2, 3, 4, 1))?.contiguous()?;
+            let mut dx = self
+                .conv_in_x_t
+                .forward(&x_t_pat.reshape((b * t5 * h5 * w5, 48))?)?
+                .reshape((b, t5, h5, w5, c5))?;
+            let rope5 = na_rope_tables(t5, h5, w5, 64, 10000.0, &self.dev)?;
+            for blk in &self.diff_blocks {
+                dx = blk.fwd(&dx, &context, &modulation, (&rope5.0, &rope5.1))?;
+            }
+            let out_norm = ops::rms_norm(&dx, Some(&self.norm_out), 1e-6)?;
+            let out_pat = self
+                .conv_out
+                .forward(&out_norm.reshape((b * t5 * h5 * w5, c5))?)?
+                .reshape((b, t5, h5, w5, 48))?
+                .permute((0, 4, 1, 2, 3))?
+                .contiguous()?;
+            let raw_pix = unpatchify_hw4(&out_pat)?;
+            return Ok((((raw_pix + 1.0)? * 0.5)?).clamp(0.0, 1.0)?);
         }
-        let out_norm = ops::rms_norm(&dx, Some(&self.norm_out), 1e-6)?;
-        let out_pat = self
-            .conv_out
-            .forward(&out_norm.reshape((b * t5 * h5 * w5, c5))?)?
-            .reshape((b, t5, h5, w5, 48))?
-            .permute((0, 4, 1, 2, 3))?
-            .contiguous()?;
-        let raw_pix = unpatchify_hw4(&out_pat)?; // [B, 3, T, H, W] in [-1, 1]
-        Ok((((raw_pix + 1.0)? * 0.5)?).clamp(0.0, 1.0)?)
+
+        // DEF-410 (rc001 layer-wise streaming, halo = kernel_t / 2 = 5):
+        // Keep context & dx in Host RAM; stream chunks of (chunk_t + 2*halo) per layer on GPU.
+        let context_cpu = context.to_device(&Device::Cpu)?;
+        drop(context);
+        crate::kernels::trim_pool();
+
+        let x_t_cpu = match x_t_noise {
+            Some(noise) => noise.to_device(&Device::Cpu)?.to_dtype(DType::F32)?,
+            None => {
+                let mut gen = crate::rng::TorchGen::new(0);
+                gen.randn_tensor(&[b, 3, t5, h5 * 4, w5 * 4], &Device::Cpu)?
+            }
+        };
+        let mut dx_chunks: Vec<Tensor> = Vec::with_capacity(t5.div_ceil(chunk_t));
+        let mut c0 = 0usize;
+        while c0 < t5 {
+            let clen = chunk_t.min(t5 - c0);
+            let xt_c = x_t_cpu.narrow(2, c0, clen)?.contiguous()?.to_device(&self.dev)?;
+            let pat_c = patchify_hw4(&xt_c)?.permute((0, 2, 3, 4, 1))?.contiguous()?;
+            let dx_c = self
+                .conv_in_x_t
+                .forward(&pat_c.reshape((b * clen * h5 * w5, 48))?)?
+                .reshape((b, clen, h5, w5, c5))?
+                .to_device(&Device::Cpu)?;
+            dx_chunks.push(dx_c);
+            c0 += chunk_t;
+        }
+        drop(x_t_cpu);
+        crate::kernels::trim_pool();
+        let mut dx_cpu = Tensor::cat(&dx_chunks, 1)?;
+        drop(dx_chunks);
+
+        let rope5_cpu = na_rope_tables(t5, h5, w5, 64, 10000.0, &Device::Cpu)?;
+        let kernel_t = 11usize;
+        let halo = kernel_t / 2;
+
+        for (li, blk) in self.diff_blocks.iter().enumerate() {
+            let mut next_chunks: Vec<Tensor> = Vec::with_capacity(t5.div_ceil(chunk_t));
+            let mut c_start = 0usize;
+            while c_start < t5 {
+                let c_end = (c_start + chunk_t).min(t5);
+                let mut h_start = c_start.saturating_sub(halo);
+                let mut h_end = (c_end + halo).min(t5);
+                if h_start == 0 {
+                    h_end = h_end.max(kernel_t.min(t5));
+                }
+                if h_end == t5 {
+                    h_start = h_start.min(t5.saturating_sub(kernel_t));
+                }
+                let h_len = h_end - h_start;
+                let valid_offset = c_start - h_start;
+                let valid_len = c_end - c_start;
+
+                let valid_cpu = {
+                    let dx_c = dx_cpu.narrow(1, h_start, h_len)?.contiguous()?.to_device(&self.dev)?;
+                    let ctx_c = context_cpu.narrow(1, h_start, h_len)?.contiguous()?.to_device(&self.dev)?;
+                    let r0 = rope5_cpu.0.narrow(1, h_start * h5 * w5, h_len * h5 * w5)?.contiguous()?.to_device(&self.dev)?;
+                    let r1 = rope5_cpu.1.narrow(1, h_start * h5 * w5, h_len * h5 * w5)?.contiguous()?.to_device(&self.dev)?;
+                    let out_c = blk.fwd(&dx_c, &ctx_c, &modulation, (&r0, &r1))?;
+                    out_c.narrow(1, valid_offset, valid_len)?.contiguous()?.to_device(&Device::Cpu)?
+                };
+                crate::kernels::trim_pool();
+                next_chunks.push(valid_cpu);
+                c_start += chunk_t;
+            }
+            dx_cpu = Tensor::cat(&next_chunks, 1)?;
+            log::info(&format!("LTX-2.5 VideoVAE Stage5 layer {}/{} done", li + 1, self.diff_blocks.len()));
+        }
+        drop(context_cpu);
+        drop(rope5_cpu);
+
+        let mut out_chunks: Vec<Tensor> = Vec::with_capacity(t5.div_ceil(chunk_t));
+        let mut c0 = 0usize;
+        while c0 < t5 {
+            let clen = chunk_t.min(t5 - c0);
+            let pix_c = {
+                let dx_c = dx_cpu.narrow(1, c0, clen)?.contiguous()?.to_device(&self.dev)?;
+                let out_norm = ops::rms_norm(&dx_c, Some(&self.norm_out), 1e-6)?;
+                let out_pat = self
+                    .conv_out
+                    .forward(&out_norm.reshape((b * clen * h5 * w5, c5))?)?
+                    .reshape((b, clen, h5, w5, 48))?
+                    .permute((0, 4, 1, 2, 3))?
+                    .contiguous()?;
+                let raw_pix = unpatchify_hw4(&out_pat)?;
+                ((((raw_pix + 1.0)? * 0.5)?).clamp(0.0, 1.0)?).to_device(&Device::Cpu)?
+            };
+            crate::kernels::trim_pool();
+            out_chunks.push(pix_c);
+            c0 += chunk_t;
+        }
+        drop(dx_cpu);
+        Ok(Tensor::cat(&out_chunks, 2)?)
     }
 
     fn decode_cpuvid(&self, z: &Tensor) -> Result<CpuVid> {

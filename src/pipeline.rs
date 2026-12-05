@@ -1400,18 +1400,64 @@ pub fn refine(&mut self, req: &Refine, zv: &Tensor, za: Option<&Tensor>) -> Resu
 
 /// Decode latents and mux them into an MP4.
 pub fn decode_and_write(&mut self, zv: &Tensor, za: &Tensor, frame_count: usize, out: &str, crf: u32) -> Result<()> {
-    let frames = self.decode_frames(zv, frame_count)?;
+    let parallel = self.mem.audio_vae_device.eq_ignore_ascii_case("cpu")
+        && !self.mem.video_vae_device.eq_ignore_ascii_case("cpu");
+
+    let (frames, wave, sr, audio_secs) = if parallel {
+        let avae_path = self.paths.audio_vae.display().to_string();
+        let avae_opt = self.avae.take();
+        let za_cpu = za.to_device(&Device::Cpu)?;
+        let (frames_res, audio_res) = std::thread::scope(|s| {
+            let audio_handle = s.spawn(move || -> Result<_> {
+                let t = Instant::now();
+                let avae = match avae_opt {
+                    Some(a) => a,
+                    None => AudioVae::load(&avae_path, &Device::Cpu)?,
+                };
+                let wave = avae.decode(&za_cpu)?;
+                Ok((avae, wave, t.elapsed().as_secs_f64()))
+            });
+            let frames_res = self.decode_frames(zv, frame_count);
+            let audio_res = audio_handle
+                .join()
+                .unwrap_or_else(|e| std::panic::resume_unwind(e));
+            (frames_res, audio_res)
+        });
+        let (avae_ret, audio_res) = match audio_res {
+            Ok((avae, wave, secs)) => {
+                let sr = avae.sample_rate;
+                (Some(avae), Ok((wave, sr, secs)))
+            }
+            Err(e) => (None, Err(e)),
+        };
+        if self.keep {
+            self.avae = avae_ret;
+        }
+        let frames = frames_res?;
+        let (wave, sr, audio_secs) = audio_res?;
+        progress::check()?;
+        progress::stage(Stage::Muxing);
+        (frames, wave, sr, audio_secs)
+    } else {
+        let frames = self.decode_frames(zv, frame_count)?;
+        let t = Instant::now();
+        progress::check()?;
+        progress::stage(Stage::Muxing);
+        let avae = self.audio_vae()?;
+        let sr = avae.sample_rate;
+        let wave = avae.decode(za)?;
+        self.release("avae");
+        (frames, wave, sr, t.elapsed().as_secs_f64())
+    };
+
     let nf = frames.dim(0)?;
-    let t = Instant::now();
-    progress::check()?;
-    progress::stage(Stage::Muxing);
-    let avae = self.audio_vae()?;
-    let sr = avae.sample_rate;
-    let wave = avae.decode(za)?;
-    self.release("avae");
     let samples = ((nf as f64 / FPS as f64) * sr as f64).round() as usize;
     let wave = wave.narrow(1, 0, samples.min(wave.dim(1)?))?;
-    log::info(&format!("audio decoded: {:.2}s in {:.1}s", wave.dim(1)? as f64 / sr as f64, t.elapsed().as_secs_f64()));
+    log::info(&format!(
+        "audio decoded: {:.2}s in {:.1}s",
+        wave.dim(1)? as f64 / sr as f64,
+        audio_secs
+    ));
     media::write_mp4(out, &frames, FPS as f64, Some((&wave, sr)), crf)?;
     if out.ends_with(".mp4") {
         let _ = media::write_wav(&out.replace(".mp4", ".wav"), &wave, sr);
