@@ -8,6 +8,7 @@ use anyhow::{bail, Context, Result};
 use candle_core::{DType, Device, Tensor};
 use clap::Parser;
 use h3_rs::config::MemoryConfig;
+use h3_rs::preset_ini::{resolve_safe_path, ModelPreset, PresetConfig, PresetResolveError};
 use h3_rs::dit::{Dit, DitCond, KeyframeCond};
 use h3_rs::sampling::{sample_denoised, simple_sigmas, Sampler};
 use ntex::util::Bytes;
@@ -76,6 +77,18 @@ struct Args {
     /// Lazy-load DiT on first /sample request instead of preloading at startup
     #[arg(long, default_value_t = false)]
     lazy_load: bool,
+
+    /// DEF-413: path to h3-models.ini whitelist & per-model presets
+    #[arg(long = "models-preset")]
+    models_preset: Option<PathBuf>,
+
+    /// DEF-413: max simultaneous resident DiT models (single-slot worker supports 1)
+    #[arg(long = "models-max", default_value_t = 1)]
+    models_max: usize,
+
+    /// DEF-413: disable automatic model loading on /sample (require POST /models/load)
+    #[arg(long = "no-models-autoload", default_value_t = false)]
+    no_models_autoload: bool,
 }
 
 #[derive(Deserialize, Debug)]
@@ -128,6 +141,10 @@ struct DitRouterCtx {
     models_dir: PathBuf,
     default_model: String,
     runtime: Arc<RwLock<DitRuntimeState>>,
+    preset: Option<Arc<PresetConfig>>,
+    models_max: usize,
+    models_autoload: bool,
+    cli_blocks: i64,
 }
 
 const DEF409_MODEL_ALIASES: &[(&str, &str)] = &[
@@ -199,8 +216,40 @@ struct SampleJob {
     req: SampleReq,
     resolved_model_name: String,
     resolved_model_path: PathBuf,
+    blocks_override: Option<i64>,
+    require_loaded: bool,
     reply: oneshot::Sender<Result<SampleResp>>,
 }
+
+#[derive(Serialize)]
+struct ModelOpOk {
+    model: Option<String>,
+    changed: bool,
+    elapsed_ms: u128,
+}
+
+enum DitCmd {
+    Sample(SampleJob),
+    Load {
+        model_name: String,
+        model_path: PathBuf,
+        blocks_override: Option<i64>,
+        reply: oneshot::Sender<Result<ModelOpOk>>,
+    },
+    Unload {
+        only_if_path: Option<PathBuf>,
+        reply: oneshot::Sender<Result<ModelOpOk>>,
+    },
+}
+
+#[derive(Debug)]
+struct ModelNotLoaded(String);
+impl std::fmt::Display for ModelNotLoaded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "model '{}' is not loaded and autoload is disabled", self.0)
+    }
+}
+impl std::error::Error for ModelNotLoaded {}
 
 #[derive(Deserialize, Debug)]
 struct DecodeReq {
@@ -318,7 +367,7 @@ fn worker_loop(
     reserve_gb: f64,
     token_chunk: usize,
     mlp_chunk: usize,
-    rx: std_mpsc::Receiver<SampleJob>,
+    rx: std_mpsc::Receiver<DitCmd>,
 ) {
     println!("[server_9411] Initializing CUDA Device 0 on worker thread...");
     let dev = match Device::new_cuda(0) {
@@ -353,20 +402,25 @@ fn worker_loop(
         dit: LoadedDit,
     }
 
-    let load_dit_into = |target_name: &str, target_path: &PathBuf| -> Result<ActiveDit> {
+    let load_dit_into = |target_name: &str, target_path: &PathBuf, blocks_ov: Option<i64>| -> Result<ActiveDit> {
         let path_str = target_path.display().to_string();
         let t0 = Instant::now();
+        let mut eff_mem = mem.clone();
+        if let Some(b) = blocks_ov {
+            eff_mem.dit_gpu_blocks = b;
+            eff_mem.dit_vram_blocks = if vram_blocks != -1 { vram_blocks } else { b };
+        }
         let arch = h3_rs::variants::detect_architecture(target_path)
             .unwrap_or(h3_rs::variants::Architecture::H3);
         let (dit, res_info, arch_name) = match arch {
             h3_rs::variants::Architecture::Ltx25Av => {
-                let d = h3_rs::dit_ltx25::Ltx25Dit::load(&path_str, &dev, &mem)
+                let d = h3_rs::dit_ltx25::Ltx25Dit::load(&path_str, &dev, &eff_mem)
                     .map_err(|e| anyhow::anyhow!("Failed to load LTX-2.5 DiT: {e}"))?;
                 let info = format!("vram:{}/ram:{}/disk:{}/total:{}", d.vram_blocks, d.ram_blocks, d.disk_blocks, d.cfg.num_layers);
                 (LoadedDit::Ltx25(d), info, "Ltx25Av".to_string())
             }
             h3_rs::variants::Architecture::H3 => {
-                let d = Dit::load(&path_str, &dev, &mem, None)
+                let d = Dit::load(&path_str, &dev, &eff_mem, None)
                     .map_err(|e| anyhow::anyhow!("Failed to load H3 DiT: {e}"))?;
                 let tiers = d.tiers();
                 let info = format!("vram:{}/ram:{}/disk:{}/total:{}", tiers.vram, tiers.ram, tiers.disk, d.cfg.layers);
@@ -387,7 +441,7 @@ fn worker_loop(
     if !lazy_load {
         if let Ok((def_name, def_path)) = resolve_dit_model_path(None, &router_ctx.default_model, &router_ctx.models_dir) {
             update_dit_state(&router_ctx, "loading", Some(def_name.clone()), Some(def_path.display().to_string()), None, None, None, false, false);
-            match load_dit_into(&def_name, &def_path) {
+            match load_dit_into(&def_name, &def_path, None) {
                 Ok(act) => {
                     update_dit_state(&router_ctx, "ready", Some(act.display_name.clone()), Some(act.canon_path.display().to_string()), Some(act.arch_name.clone()), Some(act.res_info.clone()), None, false, false);
                     cached = Some(act);
@@ -403,7 +457,67 @@ fn worker_loop(
         update_dit_state(&router_ctx, "unloaded", None, None, None, None, None, false, false);
     }
 
-    while let Ok(job) = rx.recv() {
+    while let Ok(cmd) = rx.recv() {
+        let job = match cmd {
+            DitCmd::Sample(job) => job,
+            DitCmd::Load { model_name, model_path, blocks_override, reply } => {
+                let t0 = Instant::now();
+                let same = cached.as_ref().map(|c| c.canon_path == model_path).unwrap_or(false);
+                let res = if same {
+                    Ok(ModelOpOk { model: Some(model_name), changed: false, elapsed_ms: 0 })
+                } else {
+                    let is_swap = cached.is_some();
+                    if is_swap {
+                        let prev = cached.as_ref().map(|c| c.display_name.clone());
+                        update_dit_state(&router_ctx, "swapping", prev, None, None, None, None, false, false);
+                        drop(cached.take());
+                        let _ = dev.synchronize();
+                        h3_rs::kernels::trim_pool();
+                    } else {
+                        update_dit_state(&router_ctx, "loading", Some(model_name.clone()), Some(model_path.display().to_string()), None, None, None, false, false);
+                    }
+                    match load_dit_into(&model_name, &model_path, blocks_override) {
+                        Ok(act) => {
+                            update_dit_state(&router_ctx, "ready", Some(act.display_name.clone()), Some(act.canon_path.display().to_string()), Some(act.arch_name.clone()), Some(act.res_info.clone()), None, is_swap, false);
+                            cached = Some(act);
+                            Ok(ModelOpOk { model: Some(model_name), changed: true, elapsed_ms: t0.elapsed().as_millis() })
+                        }
+                        Err(e) => {
+                            cached = None;
+                            let _ = dev.synchronize();
+                            h3_rs::kernels::trim_pool();
+                            update_dit_state(&router_ctx, "unloaded", None, None, None, None, Some(format!("{e:#}")), false, false);
+                            Err(e)
+                        }
+                    }
+                };
+                let _ = reply.send(res);
+                continue;
+            }
+            DitCmd::Unload { only_if_path, reply } => {
+                let t0 = Instant::now();
+                let matches = match (&cached, &only_if_path) {
+                    (None, _) => false,
+                    (Some(_), None) => true,
+                    (Some(c), Some(p)) => &c.canon_path == p,
+                };
+                let res = if matches {
+                    drop(cached.take());
+                    let _ = dev.synchronize();
+                    h3_rs::kernels::trim_pool();
+                    update_dit_state(&router_ctx, "unloaded", None, None, None, None, None, false, false);
+                    Ok(ModelOpOk { model: None, changed: true, elapsed_ms: t0.elapsed().as_millis() })
+                } else {
+                    Ok(ModelOpOk { model: None, changed: false, elapsed_ms: 0 })
+                };
+                let _ = reply.send(res);
+                continue;
+            }
+        };
+        if job.require_loaded && cached.as_ref().map(|c| c.canon_path.as_path()) != Some(job.resolved_model_path.as_path()) {
+            let _ = job.reply.send(Err(ModelNotLoaded(job.resolved_model_name.clone()).into()));
+            continue;
+        }
         let req = job.req;
         let target_name = job.resolved_model_name;
         let target_path = job.resolved_model_path;
@@ -428,7 +542,7 @@ fn worker_loop(
                 } else {
                     update_dit_state(&router_ctx, "loading", Some(target_name.clone()), Some(target_path.display().to_string()), None, None, None, false, false);
                 }
-                match load_dit_into(&target_name, &target_path) {
+                match load_dit_into(&target_name, &target_path, job.blocks_override) {
                     Ok(act) => {
                         update_dit_state(&router_ctx, "ready", Some(act.display_name.clone()), Some(act.canon_path.display().to_string()), Some(act.arch_name.clone()), Some(act.res_info.clone()), None, is_swap, false);
                         cached = Some(act);
@@ -773,8 +887,73 @@ async fn handle_decode(tx: std_mpsc::Sender<DecodeJob>, body: Bytes) -> HttpResp
     }
 }
 
+fn json_err(status: ntex::http::StatusCode, msg: impl Into<String>) -> HttpResponse {
+    HttpResponse::builder(status).json(&serde_json::json!({
+        "error": { "message": msg.into(), "code": status.as_u16() }
+    }))
+}
+
+fn resolve_preset_target<'a>(
+    ctx: &DitRouterCtx,
+    cfg: &'a PresetConfig,
+    requested: Option<&str>,
+) -> std::result::Result<(&'a ModelPreset, PathBuf), HttpResponse> {
+    let p = cfg.resolve_request("dit", requested).map_err(|e| match e {
+        PresetResolveError::Forbidden(m) => json_err(ntex::http::StatusCode::FORBIDDEN, m),
+        PresetResolveError::NotFound(m) => json_err(ntex::http::StatusCode::NOT_FOUND, m),
+        PresetResolveError::BadRequest(m) => json_err(ntex::http::StatusCode::BAD_REQUEST, m),
+    })?;
+    let rel = p.model.as_deref().ok_or_else(|| {
+        json_err(ntex::http::StatusCode::BAD_REQUEST, format!("preset '{}' has no model", p.alias))
+    })?;
+    let root = cfg.models_dir.as_deref().unwrap_or(&ctx.models_dir);
+    let path = resolve_safe_path(root, rel).map_err(|e| {
+        eprintln!("[preset] resolve_safe_path('{rel}') failed: {e:#}");
+        if root.join(rel).exists() {
+            json_err(ntex::http::StatusCode::FORBIDDEN, format!("model path of '{}' rejected by sandbox", p.alias))
+        } else {
+            json_err(ntex::http::StatusCode::NOT_FOUND, format!("model file of '{}' not found", p.alias))
+        }
+    })?;
+    Ok((p, path))
+}
+
+fn blocks_override_for(ctx: &DitRouterCtx, p: &ModelPreset) -> Option<i64> {
+    if ctx.cli_blocks < 0 { p.blocks } else { None }
+}
+
 async fn handle_models(ctx: DitRouterCtx) -> HttpResponse {
     let snap = ctx.runtime.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(cfg) = &ctx.preset {
+        let root = cfg.models_dir.as_deref().unwrap_or(&ctx.models_dir);
+        let data: Vec<_> = cfg.presets.values().map(|p| {
+            let is_active = match (snap.active_path.as_deref(), p.model.as_deref()) {
+                (Some(a), Some(rel)) => resolve_safe_path(root, rel)
+                    .map(|x| x.display().to_string() == a).unwrap_or(false),
+                _ => false,
+            };
+            serde_json::json!({
+                "id": p.alias,
+                "alias": p.alias,
+                "arch": p.arch,
+                "modes": p.modes,
+                "blocks": p.blocks,
+                "default_steps": p.default_steps,
+                "load_on_startup": p.load_on_startup,
+                "is_active": is_active,
+            })
+        }).collect();
+        return HttpResponse::Ok().json(&serde_json::json!({
+            "object": "list",
+            "dit_status": snap.status,
+            "default_model": ctx.default_model,
+            "active_model": snap.active_model,
+            "active_arch": snap.active_arch,
+            "models_max": ctx.models_max,
+            "autoload": ctx.models_autoload,
+            "data": data,
+        }));
+    }
     let diff_dir = ctx.models_dir.join("diffusion_models");
     let mut entries = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&diff_dir) {
@@ -786,44 +965,112 @@ async fn handle_models(ctx: DitRouterCtx) -> HttpResponse {
             let arch = h3_rs::variants::detect_architecture(&p).map(|a| format!("{a:?}")).unwrap_or_else(|_| "Unknown".to_string());
             let is_active = snap.active_path.as_deref() == Some(canon.as_str());
             entries.push(serde_json::json!({
-                "name": name,
-                "path": canon,
-                "arch": arch,
-                "is_active": is_active,
+                "name": name, "path": canon, "arch": arch, "is_active": is_active,
             }));
         }
     }
     HttpResponse::Ok().json(&serde_json::json!({
-        "dit_status": snap.status,
-        "default_model": ctx.default_model,
-        "active_model": snap.active_model,
-        "active_path": snap.active_path,
-        "active_arch": snap.active_arch,
-        "active_tiers": snap.active_tiers,
+        "dit_status": snap.status, "default_model": ctx.default_model,
+        "active_model": snap.active_model, "active_path": snap.active_path,
+        "active_arch": snap.active_arch, "active_tiers": snap.active_tiers,
         "total_swaps": snap.total_swaps,
         "aliases": ["h3", "h3-flash", "h3-pruned", "ltx25"],
         "models": entries,
     }))
 }
 
-async fn handle_sample(tx: std_mpsc::Sender<SampleJob>, ctx: DitRouterCtx, body: Bytes) -> HttpResponse {
-    let req: SampleReq = match serde_json::from_slice(&body) {
+async fn handle_sample(tx: std_mpsc::Sender<DitCmd>, ctx: DitRouterCtx, body: Bytes) -> HttpResponse {
+    let mut req: SampleReq = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return HttpResponse::BadRequest().json(&serde_json::json!({"error": format!("Invalid JSON: {e}")})),
     };
-    let (resolved_model_name, resolved_model_path) = match resolve_dit_model_path(req.model.as_deref(), &ctx.default_model, &ctx.models_dir) {
-        Ok(pair) => pair,
-        Err((400, msg)) => return HttpResponse::BadRequest().json(&serde_json::json!({"error": msg})),
-        Err((_, msg)) => return HttpResponse::NotFound().json(&serde_json::json!({"error": msg})),
+    let (resolved_model_name, resolved_model_path, blocks_override, require_loaded) = if let Some(cfg) = &ctx.preset {
+        let (p, target_path) = match resolve_preset_target(&ctx, cfg, req.model.as_deref()) {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        if req.steps < cfg.min_steps || req.steps > cfg.max_steps {
+            return json_err(ntex::http::StatusCode::BAD_REQUEST, format!("steps {} out of range [{}, {}]", req.steps, cfg.min_steps, cfg.max_steps));
+        }
+        if !ctx.models_autoload {
+            let active = ctx.runtime.read().unwrap_or_else(|e| e.into_inner()).active_path.clone();
+            if active.as_deref() != Some(target_path.display().to_string().as_str()) {
+                return json_err(ntex::http::StatusCode::CONFLICT, format!("model '{}' is not loaded; POST /models/load first", p.alias));
+            }
+        }
+        (p.alias.clone(), target_path, blocks_override_for(&ctx, p), !ctx.models_autoload)
+    } else {
+        match resolve_dit_model_path(req.model.as_deref(), &ctx.default_model, &ctx.models_dir) {
+            Ok((n, p)) => (n, p, None, false),
+            Err((400, msg)) => return HttpResponse::BadRequest().json(&serde_json::json!({"error": msg})),
+            Err((_, msg)) => return HttpResponse::NotFound().json(&serde_json::json!({"error": msg})),
+        }
     };
     let (reply, rx) = oneshot::channel();
-    if tx.send(SampleJob { req, resolved_model_name, resolved_model_path, reply }).is_err() {
+    let job = SampleJob { req, resolved_model_name, resolved_model_path, blocks_override, require_loaded, reply };
+    if tx.send(DitCmd::Sample(job)).is_err() {
         return HttpResponse::ServiceUnavailable().json(&serde_json::json!({"error": "Worker thread stopped"}));
     }
     match rx.await {
         Ok(Ok(resp)) => HttpResponse::Ok().json(&resp),
-        Ok(Err(e)) => HttpResponse::InternalServerError().json(&serde_json::json!({"error": format!("{e:#}")})),
+        Ok(Err(e)) => match e.downcast_ref::<ModelNotLoaded>() {
+            Some(m) => json_err(ntex::http::StatusCode::CONFLICT, m.to_string()),
+            None => HttpResponse::InternalServerError().json(&serde_json::json!({"error": format!("{e:#}")})),
+        },
         Err(_) => HttpResponse::ServiceUnavailable().json(&serde_json::json!({"error": "Worker canceled request"})),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ModelOpBody {
+    model: Option<String>,
+}
+
+fn parse_model_op(body: &Bytes) -> std::result::Result<ModelOpBody, HttpResponse> {
+    if body.iter().all(|b| b.is_ascii_whitespace()) { return Ok(ModelOpBody::default()); }
+    serde_json::from_slice(body).map_err(|e| json_err(ntex::http::StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))
+}
+
+async fn handle_model_load(tx: std_mpsc::Sender<DitCmd>, ctx: DitRouterCtx, body: Bytes) -> HttpResponse {
+    let Some(cfg) = &ctx.preset else {
+        return json_err(ntex::http::StatusCode::NOT_FOUND, "model management requires --models-preset");
+    };
+    let op = match parse_model_op(&body) { Ok(v) => v, Err(r) => return r };
+    let (p, path) = match resolve_preset_target(&ctx, cfg, op.model.as_deref()) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (reply, rx) = oneshot::channel();
+    if tx.send(DitCmd::Load { model_name: p.alias.clone(), model_path: path, blocks_override: blocks_override_for(&ctx, p), reply }).is_err() {
+        return json_err(ntex::http::StatusCode::SERVICE_UNAVAILABLE, "dit worker is not running");
+    }
+    match rx.await {
+        Ok(Ok(ok)) => HttpResponse::Ok().json(&ok),
+        Ok(Err(e)) => json_err(ntex::http::StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+        Err(_) => json_err(ntex::http::StatusCode::INTERNAL_SERVER_ERROR, "dit worker dropped command"),
+    }
+}
+
+async fn handle_model_unload(tx: std_mpsc::Sender<DitCmd>, ctx: DitRouterCtx, body: Bytes) -> HttpResponse {
+    let Some(cfg) = &ctx.preset else {
+        return json_err(ntex::http::StatusCode::NOT_FOUND, "model management requires --models-preset");
+    };
+    let op = match parse_model_op(&body) { Ok(v) => v, Err(r) => return r };
+    let only_if_path = match op.model.as_deref() {
+        Some(alias) => match resolve_preset_target(&ctx, cfg, Some(alias)) {
+            Ok((_, path)) => Some(path),
+            Err(r) => return r,
+        },
+        None => None,
+    };
+    let (reply, rx) = oneshot::channel();
+    if tx.send(DitCmd::Unload { only_if_path, reply }).is_err() {
+        return json_err(ntex::http::StatusCode::SERVICE_UNAVAILABLE, "dit worker is not running");
+    }
+    match rx.await {
+        Ok(Ok(ok)) => HttpResponse::Ok().json(&ok),
+        Ok(Err(e)) => json_err(ntex::http::StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+        Err(_) => json_err(ntex::http::StatusCode::INTERNAL_SERVER_ERROR, "dit worker dropped command"),
     }
 }
 
@@ -843,13 +1090,40 @@ async fn main() -> std::io::Result<()> {
     let (tx_dit, rx_dit) = std_mpsc::channel();
     let (tx_vae, rx_vae) = std_mpsc::channel();
 
+    let preset: Option<Arc<PresetConfig>> = match &args.models_preset {
+        None => None,
+        Some(p) => {
+            if !is_vae && args.models_max != 1 {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("--models-max {} not supported yet (single-slot worker); use 1", args.models_max)));
+            }
+            let cfg = PresetConfig::from_file(p, Some(&args.models_dir))
+                .and_then(|c| { c.validate_startup_quotas(args.models_max, args.lazy_load)?; Ok(c) })
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{e:#}")))?;
+            let root = cfg.models_dir.as_deref().unwrap_or(&args.models_dir);
+            for pr in cfg.presets.values() {
+                if !is_vae && pr.modes.iter().any(|m| m.eq_ignore_ascii_case("dit")) {
+                    let rel = pr.model.as_deref().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("[{}] missing model", pr.alias)))?;
+                    resolve_safe_path(root, rel).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("[{}] model: {e:#}", pr.alias)))?;
+                }
+            }
+            Some(Arc::new(cfg))
+        }
+    };
+    let default_model = match &preset {
+        Some(cfg) if !is_vae => cfg.resolve_request("dit", None).map(|p| p.alias.clone()).unwrap_or_else(|_| args.model.clone()),
+        _ => args.model.clone(),
+    };
     let router_ctx = DitRouterCtx {
         models_dir: args.models_dir.clone(),
-        default_model: args.model.clone(),
+        default_model,
         runtime: Arc::new(RwLock::new(DitRuntimeState {
             status: if is_vae { "vae".to_string() } else { "unloaded".to_string() },
             ..Default::default()
         })),
+        preset: preset.clone(),
+        models_max: args.models_max,
+        models_autoload: !args.no_models_autoload,
+        cli_blocks: args.blocks,
     };
 
     if is_vae {
@@ -886,11 +1160,15 @@ async fn main() -> std::io::Result<()> {
 
     HttpServer::new(async move |_| {
         let txd = tx_dit_main.clone();
+        let txd_l = tx_dit_main.clone();
+        let txd_u = tx_dit_main.clone();
         let txv = tx_vae_main.clone();
         let m = mode_tag.clone();
         let ctx_h = router_main.clone();
         let ctx_m = router_main.clone();
         let ctx_s = router_main.clone();
+        let ctx_l = router_main.clone();
+        let ctx_u = router_main.clone();
         App::new()
             .service(web::resource("/health").to(move || {
                 let m = m.clone();
@@ -913,6 +1191,8 @@ async fn main() -> std::io::Result<()> {
                 }
             }))
             .service(web::resource("/models").route(web::get().to(move || handle_models(ctx_m.clone()))))
+            .service(web::resource("/models/load").route(web::post().to(move |body: Bytes| handle_model_load(txd_l.clone(), ctx_l.clone(), body))))
+            .service(web::resource("/models/unload").route(web::post().to(move |body: Bytes| handle_model_unload(txd_u.clone(), ctx_u.clone(), body))))
             .service(web::resource("/sample").route(web::post().to(move |body: Bytes| handle_sample(txd.clone(), ctx_s.clone(), body))))
             .service(web::resource("/decode").route(web::post().to(move |body: Bytes| handle_decode(txv.clone(), body))))
     })
