@@ -4334,14 +4334,19 @@ pub fn can_fuse_rotation(k: usize, group: usize) -> bool {
     fuse_rotation_shape_ok(k, group) && fused_rot_override().unwrap_or(false)
 }
 
-/// Device-aware ConvRot fusion: auto-enabled on Pascal/Turing cc < 75 (sm_61), off by default on sm_75+.
-pub fn can_fuse_rotation_dev(dev: &candle_core::Device, k: usize, group: usize) -> bool {
+/// Device-aware ConvRot fusion with optional per-model override (DEF-415).
+pub fn can_fuse_rotation_dev_opt(dev: &candle_core::Device, k: usize, group: usize, ov: Option<bool>) -> bool {
     if !fuse_rotation_shape_ok(k, group) {
         return false;
     }
     let is_cuda = dev.is_cuda();
     let cc = if is_cuda { crate::attn8::arch_of_device(dev).map(|(_, c)| c) } else { None };
-    fused_rot_policy(is_cuda, cc, fused_rot_override())
+    fused_rot_policy(is_cuda, cc, ov.or_else(fused_rot_override))
+}
+
+/// Device-aware ConvRot fusion: auto-enabled on Pascal/Turing cc < 75 (sm_61), off by default on sm_75+.
+pub fn can_fuse_rotation_dev(dev: &candle_core::Device, k: usize, group: usize) -> bool {
+    can_fuse_rotation_dev_opt(dev, k, group, None)
 }
 
 /// [`int8_linear`], optionally rotating activations (ConvRot, group 256) inside the quantizer and

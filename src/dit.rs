@@ -645,7 +645,8 @@ impl Dit {
         let cfg = DitConfig::detect(&f)?;
         let cc_info = crate::attn8::arch_of_device(dev);
         let is_ampere = cc_info.as_ref().map(|(_, cc)| *cc >= 80).unwrap_or(true);
-        let dtype = match std::env::var("H3_DTYPE").ok().as_deref() {
+        let dtype_str = mem.runtime_opts.dtype.clone().or_else(|| std::env::var("H3_DTYPE").ok());
+        let dtype = match dtype_str.as_deref() {
             Some("f32") | Some("F32") => DType::F32,
             Some("f16") | Some("F16") => DType::F16,
             Some("bf16") | Some("BF16") => {
@@ -697,7 +698,8 @@ impl Dit {
         crate::kernels::keep_pool_memory(dev);
         #[cfg(feature = "cuda")]
         let is_w4a4_preswizzled = is_w4a4_preswizzled_file(&f);
-        let streaming = if dev.is_cuda() && tiers.vram < cfg.layers && is_w4a4_preswizzled && std::env::var("H3_STREAMING").map(|v| v != "0").unwrap_or(true) {
+        let streaming_opt = mem.runtime_opts.streaming.unwrap_or_else(|| std::env::var("H3_STREAMING").map(|v| v != "0").unwrap_or(true));
+        let streaming = if dev.is_cuda() && tiers.vram < cfg.layers && is_w4a4_preswizzled && streaming_opt {
             let max_slot_bytes = (block_bytes + 4096).next_multiple_of(4096);
             log::info(&format!(
                 "StreamingEngine: initializing 3-tier streaming ({} VRAM, {} RAM, {} Disk, slot {} MB)",
@@ -723,7 +725,7 @@ impl Dit {
         ));
         let mut blocks = vec![];
         for i in 0..cfg.layers {
-            if std::env::var("H3_DEBUG").is_ok() {
+            if mem.runtime_opts.debug.unwrap_or_else(|| std::env::var("H3_DEBUG").is_ok()) {
                 let (free, _) = crate::config::vram_info().unwrap_or((0, 0));
                 log::info(&format!("loading block {i}, free VRAM {:.2} GB", free as f64 / 1e9));
             }
@@ -1056,7 +1058,7 @@ impl Dit {
         let q = kernels::qk_norm_rope(qkv, 0, h, d, qn, rope, rot, self.dtype)?;
         let k = kernels::qk_norm_rope(qkv, inner, h, d, kn, rope, rot, self.dtype)?;
 
-        let prefer_flash = std::env::var("H3_ATTN").map(|v| v != "int8" && v != "attn8").unwrap_or(true);
+        let prefer_flash = self.mem.runtime_opts.attn.as_deref().map(|v| v != "int8" && v != "attn8").unwrap_or_else(|| std::env::var("H3_ATTN").map(|v| v != "int8" && v != "attn8").unwrap_or(true));
         #[cfg(feature = "flash-attn")]
         {
             if prefer_flash && q.device().is_cuda() && matches!(q.dtype(), DType::F16 | DType::BF16) && d <= 256 {
@@ -1094,7 +1096,7 @@ impl Dit {
     /// pass has ~150k tokens). Head groups project, rope and attend `heads / groups` heads at a time, so the full
     /// qkv never exists. Results are the same; short sequences keep the single fused projection.
     fn attn_groups(&self, tokens: usize, lin: &QLinear) -> usize {
-        if let Some(g) = std::env::var("H3_ATTN_GROUPS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        if let Some(g) = self.mem.runtime_opts.attn_groups.or_else(|| std::env::var("H3_ATTN_GROUPS").ok().and_then(|v| v.parse::<usize>().ok())) {
             return if g >= 1 && self.cfg.heads % g == 0 { g } else { 1 };
         }
         let (free_vram_attn, _) = crate::config::vram_info().unwrap_or((0, 0));
@@ -1115,9 +1117,8 @@ impl Dit {
         let is_w4a4 = matches!(lin.fmt, crate::weights::QFormat::AmpereW4A4Preswizzled { .. });
         let is_attn8 = crate::attn8::available_arch(&self.dev);
         let ok = (is_w4a4 || is_attn8) && lin.loras.is_empty() && !lin.interleaved && lin.block_scale.is_none() && self.cfg.head_dim == 128;
-        let budget: usize = std::env::var("H3_ATTN_BUDGET")
-            .ok()
-            .and_then(|v| v.parse().ok())
+        let budget: usize = self.mem.runtime_opts.attn_budget
+            .or_else(|| std::env::var("H3_ATTN_BUDGET").ok().and_then(|v| v.parse().ok()))
             .unwrap_or(400_000_000);
         if !ok || qkv_bytes <= budget {
             return 1;
@@ -1149,7 +1150,7 @@ impl Dit {
         let s = n1.dim(0)?;
         let inner = h * d;
         let att_bytes_calc = s * inner * self.dtype.size_in_bytes();
-        let force_gpu_att = std::env::var("H3_FORCE_GPU_ATT").map(|v| v == "1" || v == "true").unwrap_or(false);
+        let force_gpu_att = self.mem.runtime_opts.force_gpu_att.unwrap_or_else(|| std::env::var("H3_FORCE_GPU_ATT").map(|v| v == "1" || v == "true").unwrap_or(false));
         println!("[attend_factorized] entered: s={}, free VRAM={:.2} GB", s, crate::config::vram_info().unwrap_or((0,0)).0 as f64 / 1e9);
         let (offload_att, offload_mid) = if s > 30000 {
             let (free_vram_start, _) = crate::config::vram_info().unwrap_or((0, 0));
@@ -1217,7 +1218,7 @@ impl Dit {
             let vt = prof::time("v up", &self.dev, || v_up.forward_chunked(&mid_v, chunk))?;
 
             let o = prof::time("attention", &self.dev, || -> Result<Tensor> {
-                let prefer_flash = std::env::var("H3_ATTN").map(|v| v != "int8" && v != "attn8").unwrap_or(true);
+                let prefer_flash = self.mem.runtime_opts.attn.as_deref().map(|v| v != "int8" && v != "attn8").unwrap_or_else(|| std::env::var("H3_ATTN").map(|v| v != "int8" && v != "attn8").unwrap_or(true));
                 #[cfg(feature = "flash-attn")]
                 {
                     if prefer_flash && q_norm.device().is_cuda() && matches!(q_norm.dtype(), DType::F16 | DType::BF16) && d <= 256 {
@@ -1271,7 +1272,7 @@ impl Dit {
         let n1_pq = if qkv.loras.is_empty() && crate::kernels::can_use_prequant_i8(&self.dev) && crate::weights::int8_enabled() {
             if let crate::weights::QFormat::Int8 { convrot } = qkv.fmt {
                 let k_in = n1.dim(1)?;
-                let fuse = convrot.map(|g| crate::kernels::can_fuse_rotation_dev(&self.dev, k_in, g)).unwrap_or(false);
+                let fuse = convrot.map(|g| crate::kernels::can_fuse_rotation_dev_opt(&self.dev, k_in, g, self.mem.runtime_opts.fused_rot)).unwrap_or(false);
                 let (free_vram_pq, _) = crate::config::vram_info().unwrap_or((0, 0));
                 if (convrot.is_none() || fuse) && free_vram_pq > n1.elem_count() + 1_200_000_000 {
                     Some(crate::kernels::quantize_i8_for_linear(&n1, fuse)?)
@@ -1284,7 +1285,7 @@ impl Dit {
         };
         let (free_vram_att, _) = crate::config::vram_info().unwrap_or((0, 0));
         let att_bytes_calc = s * inner * self.dtype.size_in_bytes();
-        let force_gpu_att = std::env::var("H3_FORCE_GPU_ATT").map(|v| v == "1" || v == "true").unwrap_or(false);
+        let force_gpu_att = self.mem.runtime_opts.force_gpu_att.unwrap_or_else(|| std::env::var("H3_FORCE_GPU_ATT").map(|v| v == "1" || v == "true").unwrap_or(false));
         let offload_att = !force_gpu_att && (s > 140000 || (s > 30000 && free_vram_att < att_bytes_calc + 1_000_000_000));
         println!("[attend_grouped_qkv] start: s={}, groups={}, w={}, offload_att={}", s, groups, w, offload_att);
         let pinned_att = if offload_att {
@@ -1317,7 +1318,7 @@ impl Dit {
             let vt = prof::time("qkv linear", &self.dev, || proj(2 * inner, g))?;
             println!("[attend_grouped_qkv] g={}: vt projected, free VRAM={:.2} GB", g, crate::config::vram_info().unwrap_or((0,0)).0 as f64 / 1e9);
             let o = prof::time("attention", &self.dev, || -> Result<Tensor> {
-                let prefer_flash = std::env::var("H3_ATTN").map(|v| v != "int8" && v != "attn8").unwrap_or(true);
+                let prefer_flash = self.mem.runtime_opts.attn.as_deref().map(|v| v != "int8" && v != "attn8").unwrap_or_else(|| std::env::var("H3_ATTN").map(|v| v != "int8" && v != "attn8").unwrap_or(true));
                 #[cfg(feature = "flash-attn")]
                 {
                     if prefer_flash && q.device().is_cuda() && matches!(q.dtype(), DType::F16 | DType::BF16) && d <= 256 {
@@ -1585,7 +1586,7 @@ impl Dit {
         let groups = match &b.qkv {
             QkvProj::Fused(qkv) => self.attn_groups(x.dim(0)?, qkv),
             QkvProj::Factorized { .. } => {
-                if let Some(g) = std::env::var("H3_ATTN_GROUPS").ok().and_then(|v| v.parse::<usize>().ok()) {
+                if let Some(g) = self.mem.runtime_opts.attn_groups.or_else(|| std::env::var("H3_ATTN_GROUPS").ok().and_then(|v| v.parse::<usize>().ok())) {
                     if g >= 1 && self.cfg.heads % g == 0 {
                         g
                     } else {
@@ -1598,12 +1599,12 @@ impl Dit {
             }
         };
         let (free_vram_now, _) = crate::config::vram_info().unwrap_or((0, 0));
-        let zero_offload_env = std::env::var("H3_ZERO_OFFLOAD").map(|v| v != "0" && v != "false");
-        let use_zero_offload = zero_offload_env.unwrap_or(free_vram_now >= 2_000_000_000);
+        let use_zero_offload = self.mem.runtime_opts.zero_offload.unwrap_or_else(|| std::env::var("H3_ZERO_OFFLOAD").map(|v| v != "0" && v != "false").unwrap_or(free_vram_now >= 2_000_000_000));
 
+        let scaled_f16_opt = self.mem.runtime_opts.scaled_f16_x.unwrap_or_else(|| std::env::var("H3_SCALED_F16_X").map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off")).unwrap_or(true));
         let use_scaled_f16_x = !use_zero_offload && x.dim(0)? > 30000 && self.dtype == DType::F32
             && crate::kernels::can_use_prequant_i8(dev)
-            && std::env::var("H3_SCALED_F16_X").map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off")).unwrap_or(true);
+            && scaled_f16_opt;
 
         let (n1, x_saved, x_scaled, x_holder, dev_ref) = if use_zero_offload {
             println!("[dit] run_block: ZERO ACTIVATION OFFLOAD (X persistent on GPU), free VRAM={:.2} GB", free_vram_now as f64 / 1e9);

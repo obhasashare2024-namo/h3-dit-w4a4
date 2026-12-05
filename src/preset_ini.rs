@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use crate::config::RuntimeOpts;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PresetResolveError { Forbidden(String), NotFound(String), BadRequest(String) }
@@ -19,7 +20,7 @@ impl fmt::Display for PresetResolveError {
 }
 impl std::error::Error for PresetResolveError {}
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ModelPreset {
     pub alias: String, pub arch: Option<String>, pub modes: Vec<String>, pub model: Option<String>,
     pub video_vae: Option<String>, pub audio_vae: Option<String>, pub blocks: Option<i64>,
@@ -34,12 +35,14 @@ pub struct ModelPreset {
     pub reserve_gb: Option<f64>,
     pub token_chunk: Option<usize>,
     pub mlp_chunk: Option<usize>,
+    pub runtime_opts: RuntimeOpts,
 }
 #[derive(Debug, Clone)]
 pub struct PresetConfig {
     pub version: u32, pub schema: Option<String>, pub strict_whitelist: bool, pub models_dir: Option<PathBuf>,
     pub default_model: Option<String>, pub min_steps: usize, pub max_steps: usize,
     pub max_compute_cap: Option<u32>, pub presets: BTreeMap<String, ModelPreset>,
+    pub content_hash: u64,
 }
 
 type Kv = BTreeMap<String, (usize, String)>;
@@ -153,7 +156,7 @@ pub fn parse_preset_ini(src: &str, cli_models_dir: Option<&Path>) -> Result<Pres
             video_vae: text(&m, "video-vae"), audio_vae: text(&m, "audio-vae"), blocks: opt(&m, "blocks")?,
             default_steps: opt(&m, "default-steps")?, video_device: text(&m, "video-device"),
             audio_device: text(&m, "audio-device"), ram_required_mb: opt(&m, "ram-required-mb")?,
-            vram_required_mb: opt(&m, "vram-required-mb")?, env_overrides: env,
+            vram_required_mb: opt(&m, "vram-required-mb")?, env_overrides: env.clone(),
             load_on_startup: flag(&m, "load-on-startup")?.unwrap_or(false),
             lazy_load: flag(&m, "lazy-load")?.unwrap_or(false),
             vram_blocks: None,
@@ -164,6 +167,7 @@ pub fn parse_preset_ini(src: &str, cli_models_dir: Option<&Path>) -> Result<Pres
             reserve_gb: None,
             token_chunk: None,
             mlp_chunk: None,
+            runtime_opts: parse_runtime_opts(&env)?,
         };
         let mut p = p;
         for k in ["vram-blocks", "ram-blocks", "disk-blocks", "tier-ratio", "offload", "reserve-gb", "token-chunk", "mlp-chunk"] {
@@ -186,6 +190,7 @@ pub fn parse_preset_ini(src: &str, cli_models_dir: Option<&Path>) -> Result<Pres
         strict_whitelist: flag(&star.kv, "strict-whitelist")?.unwrap_or(true),
         models_dir: cli_models_dir.map(Path::to_path_buf).or_else(|| text(&star.kv, "models-dir").map(PathBuf::from)),
         max_compute_cap: opt(&star.kv, "max-compute-cap")?,
+        content_hash: fnv1a64(src.as_bytes()),
     })
 }
 
@@ -227,6 +232,100 @@ impl PresetConfig {
     }
 }
 
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn parse_env_bool(k: &str, v: &str) -> Result<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => bail!("invalid bool for env.{k}: '{v}'"),
+    }
+}
+
+pub fn parse_runtime_opts(env: &BTreeMap<String, String>) -> Result<RuntimeOpts> {
+    let mut opts = RuntimeOpts::default();
+    for (k, v) in env {
+        match k.as_str() {
+            "H3_ATTN_GROUPS" => {
+                let g: usize = v.trim().parse().map_err(|_| anyhow!("invalid env.{k} '{v}': expected usize"))?;
+                if g == 0 { bail!("env.{k} must be >= 1"); }
+                opts.attn_groups = Some(g);
+            }
+            "H3_FUSED_ROT" => {
+                let t = v.trim().to_ascii_lowercase();
+                if t == "auto" { opts.fused_rot = None; }
+                else { opts.fused_rot = Some(parse_env_bool(k, v)?); }
+            }
+            "H3_STREAMING" => opts.streaming = Some(parse_env_bool(k, v)?),
+            "H3_DTYPE" => {
+                let t = v.trim().to_ascii_lowercase();
+                match t.as_str() {
+                    "f32" | "f16" | "bf16" => opts.dtype = Some(t),
+                    _ => bail!("invalid env.{k} '{v}': expected f32|f16|bf16"),
+                }
+            }
+            "H3_ATTN" => {
+                let t = v.trim().to_ascii_lowercase();
+                match t.as_str() {
+                    "flash" | "int8" | "attn8" => opts.attn = Some(t),
+                    _ => bail!("invalid env.{k} '{v}': expected flash|int8|attn8"),
+                }
+            }
+            "H3_ATTN_BUDGET" => {
+                let b: usize = v.trim().parse().map_err(|_| anyhow!("invalid env.{k} '{v}': expected usize"))?;
+                if b == 0 { bail!("env.{k} must be > 0"); }
+                opts.attn_budget = Some(b);
+            }
+            "H3_FORCE_GPU_ATT" => opts.force_gpu_att = Some(parse_env_bool(k, v)?),
+            "H3_ZERO_OFFLOAD" => opts.zero_offload = Some(parse_env_bool(k, v)?),
+            "H3_SCALED_F16_X" => opts.scaled_f16_x = Some(parse_env_bool(k, v)?),
+            "H3_PROFILE" => opts.profile = Some(parse_env_bool(k, v)?),
+            "H3_DEBUG" => opts.debug = Some(parse_env_bool(k, v)?),
+            _ => bail!("forbidden or unknown env override 'env.{k}' (not in RuntimeOpts whitelist)"),
+        }
+    }
+    Ok(opts)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PresetDiff {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub changed: Vec<String>,
+}
+
+impl PresetDiff {
+    pub fn has_changes(&self) -> bool {
+        !self.added.is_empty() || !self.removed.is_empty() || !self.changed.is_empty()
+    }
+}
+
+impl PresetConfig {
+    pub fn diff(&self, next: &PresetConfig) -> PresetDiff {
+        let mut d = PresetDiff::default();
+        for k in next.presets.keys() {
+            match self.presets.get(k) {
+                None => d.added.push(k.clone()),
+                Some(old_p) if old_p != &next.presets[k] => d.changed.push(k.clone()),
+                _ => {}
+            }
+        }
+        for k in self.presets.keys() {
+            if !next.presets.contains_key(k) {
+                d.removed.push(k.clone());
+            }
+        }
+        d
+    }
+}
 
 fn apply_tier_key(p: &mut ModelPreset, key: &str, val: &str, line: usize) -> Result<bool> {
     match key {
@@ -575,8 +674,8 @@ mod tests {
 
     #[test]
     fn star_inheritance_and_scope_boundaries() {
-        let src = "version=1\n[*]\nmodels-dir=/m\nmin-steps=2\nmax-steps=8\narch=h3\nlazy-load=true\nenv.FOO=1\n\
-                   [a]\nmodel=a.bin\ndefault-steps=4\nenv.BAR=2\n[b]\nmodel=b.bin\narch=ltx\nlazy_load=false\n";
+        let src = "version=1\n[*]\nmodels-dir=/m\nmin-steps=2\nmax-steps=8\narch=h3\nlazy-load=true\nenv.H3_PROFILE=1\n\
+                   [a]\nmodel=a.bin\ndefault-steps=4\nenv.H3_DEBUG=1\n[b]\nmodel=b.bin\narch=ltx\nlazy_load=false\n";
         let c = parse_preset_ini(src, None).unwrap();
         let (a, b) = (&c.presets["a"], &c.presets["b"]);
         assert!(a.lazy_load && !b.lazy_load);
@@ -740,6 +839,44 @@ fn dir_mode_strict_version_and_offload_case() {
     o.write("m.ini", "offload = RAM\n");
     let msg = format!("{:#}", PresetConfig::from_path(&o.0, Some(o.0.as_path())).unwrap_err());
     assert!(msg.contains("offload"), "{msg}");
+}
+
+#[test]
+fn env_overrides_parse_into_runtime_opts_and_reject_forbidden() {
+    let d = TmpDir::new("envopts");
+    d.write("_global.ini", "version = 1\n[*]\nstrict-whitelist = true\n");
+    d.write("h3-dit.ini", "arch = H3\nmodes = dit\nmodel = m.safetensors\nenv.H3_ATTN_GROUPS = 14\nenv.H3_FUSED_ROT = 1\nenv.H3_DTYPE = f32\nenv.H3_STREAMING = true\n");
+    let cfg = PresetConfig::from_path(&d.0, Some(d.0.as_path())).unwrap();
+    let p = cfg.presets.get("h3-dit").unwrap();
+    assert_eq!(p.runtime_opts.attn_groups, Some(14));
+    assert_eq!(p.runtime_opts.fused_rot, Some(true));
+    assert_eq!(p.runtime_opts.dtype.as_deref(), Some("f32"));
+    assert_eq!(p.runtime_opts.streaming, Some(true));
+
+    let bad = TmpDir::new("envbad");
+    bad.write("m.ini", "env.H3_NAN_CHECK = 0\n");
+    let err = format!("{:#}", PresetConfig::from_path(&bad.0, Some(bad.0.as_path())).unwrap_err());
+    assert!(err.contains("H3_NAN_CHECK") && err.contains("whitelist"), "{err}");
+}
+
+#[test]
+fn preset_diff_detects_added_removed_changed() {
+    let a = TmpDir::new("diff_a");
+    a.write("_global.ini", "version = 1\n");
+    a.write("m1.ini", "model = a.safetensors\nram-blocks = 10\n");
+    a.write("m2.ini", "model = b.safetensors\nram-blocks = 20\n");
+    let cfg_a = PresetConfig::from_path(&a.0, Some(a.0.as_path())).unwrap();
+
+    let b = TmpDir::new("diff_b");
+    b.write("_global.ini", "version = 1\n");
+    b.write("m1.ini", "model = a.safetensors\nram-blocks = 12\n");
+    b.write("m3.ini", "model = c.safetensors\nram-blocks = 30\n");
+    let cfg_b = PresetConfig::from_path(&b.0, Some(b.0.as_path())).unwrap();
+
+    let diff = cfg_a.diff(&cfg_b);
+    assert_eq!(diff.added, vec!["m3"]);
+    assert_eq!(diff.removed, vec!["m2"]);
+    assert_eq!(diff.changed, vec!["m1"]);
 }
 // END_PRESET_INI (delta 3/3)
 }

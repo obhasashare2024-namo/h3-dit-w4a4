@@ -19,6 +19,22 @@ impl TierDistribution {
     }
 }
 
+/// Per-model typed runtime overrides parsed from `env.H3_*` keys in preset INIs (DEF-415).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeOpts {
+    pub attn_groups: Option<usize>,
+    pub fused_rot: Option<bool>,
+    pub streaming: Option<bool>,
+    pub dtype: Option<String>,
+    pub attn: Option<String>,
+    pub attn_budget: Option<usize>,
+    pub force_gpu_att: Option<bool>,
+    pub zero_offload: Option<bool>,
+    pub scaled_f16_x: Option<bool>,
+    pub profile: Option<bool>,
+    pub debug: Option<bool>,
+}
+
 /// How the pipeline spends VRAM and RAM. Every field has a preset default; see `configs/*.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -63,6 +79,9 @@ pub struct MemoryConfig {
     pub video_vae_device: String,
     /// Device preference for AudioVAE: `auto`, `gpu`, or `cpu`.
     pub audio_vae_device: String,
+    /// Per-model typed runtime overrides from preset `env.H3_*` (DEF-415).
+    #[serde(skip)]
+    pub runtime_opts: RuntimeOpts,
 }
 
 impl Default for MemoryConfig {
@@ -107,6 +126,7 @@ impl Preset {
             vae_dtype: "f16".into(),
             video_vae_device: "auto".into(),
             audio_vae_device: "auto".into(),
+            runtime_opts: RuntimeOpts::default(),
         };
         match self {
             Preset::Auto => MemoryConfig { dit_gpu_blocks: -1, te_gpu_layers: -1, ..base },

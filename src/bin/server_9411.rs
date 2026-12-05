@@ -1,3 +1,5 @@
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -7,7 +9,7 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use candle_core::{DType, Device, Tensor};
 use clap::Parser;
-use h3_rs::config::MemoryConfig;
+use h3_rs::config::{MemoryConfig, RuntimeOpts};
 use h3_rs::preset_ini::{resolve_safe_path, ModelPreset, PresetConfig, PresetResolveError};
 use h3_rs::dit::{Dit, DitCond, KeyframeCond};
 use h3_rs::sampling::{sample_denoised, simple_sigmas, Sampler};
@@ -141,10 +143,20 @@ struct DitRouterCtx {
     models_dir: PathBuf,
     default_model: String,
     runtime: Arc<RwLock<DitRuntimeState>>,
-    preset: Option<Arc<PresetConfig>>,
+    preset: Arc<RwLock<Option<Arc<PresetConfig>>>>,
+    preset_source: Option<PathBuf>,
+    preset_generation: Arc<AtomicU64>,
+    reload_lock: Arc<tokio::sync::Mutex<()>>,
+    is_vae: bool,
     models_max: usize,
     models_autoload: bool,
     cli_blocks: i64,
+}
+
+impl DitRouterCtx {
+    fn preset_snapshot(&self) -> Option<Arc<PresetConfig>> {
+        self.preset.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 const DEF409_MODEL_ALIASES: &[(&str, &str)] = &[
@@ -223,6 +235,7 @@ struct TierOverride {
     reserve_gb: Option<f64>,
     token_chunk: Option<usize>,
     mlp_chunk: Option<usize>,
+    runtime_opts: RuntimeOpts,
 }
 
 impl TierOverride {
@@ -237,10 +250,12 @@ impl TierOverride {
             reserve_gb: p.reserve_gb,
             token_chunk: p.token_chunk,
             mlp_chunk: p.mlp_chunk,
+            runtime_opts: p.runtime_opts.clone(),
         };
         if ov.blocks.is_some() || ov.vram_blocks.is_some() || ov.ram_blocks.is_some()
             || ov.disk_blocks.is_some() || ov.tier_ratio.is_some() || ov.offload.is_some()
             || ov.reserve_gb.is_some() || ov.token_chunk.is_some() || ov.mlp_chunk.is_some()
+            || ov.runtime_opts != RuntimeOpts::default()
         { Some(ov) } else { None }
     }
 }
@@ -457,6 +472,7 @@ fn worker_loop(
             if let Some(rg) = ov.reserve_gb { eff_mem.reserve_gb = rg; }
             if let Some(tc) = ov.token_chunk { eff_mem.token_chunk = tc; }
             if let Some(mc) = ov.mlp_chunk { eff_mem.mlp_chunk = mc; }
+            eff_mem.runtime_opts = ov.runtime_opts;
         }
         let arch = h3_rs::variants::detect_architecture(target_path)
             .unwrap_or(h3_rs::variants::Architecture::H3);
@@ -924,9 +940,23 @@ async fn handle_decode(tx: std_mpsc::Sender<DecodeJob>, ctx: DitRouterCtx, body:
         Ok(r) => r,
         Err(e) => return HttpResponse::BadRequest().json(&serde_json::json!({"error": format!("Invalid JSON: {e}")})),
     };
-    if let Some(cfg) = &ctx.preset {
+    if let Some(cfg) = ctx.preset_snapshot() {
         let root = cfg.models_dir.as_deref().unwrap_or(&ctx.models_dir);
-        if let Ok(p) = cfg.resolve_request("vae", req.dit_hint.as_deref()) {
+        let hint_opt = req.dit_hint.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let resolved = match hint_opt {
+            Some(h) => match cfg.resolve_request("vae", Some(h)) {
+                Ok(p) => Some(p),
+                Err(PresetResolveError::BadRequest(m)) => return json_err(ntex::http::StatusCode::BAD_REQUEST, m),
+                Err(PresetResolveError::Forbidden(m)) | Err(PresetResolveError::NotFound(m)) => {
+                    if cfg.strict_whitelist {
+                        return json_err(ntex::http::StatusCode::FORBIDDEN, m);
+                    }
+                    None
+                }
+            },
+            None => cfg.resolve_request("vae", None).ok(),
+        };
+        if let Some(p) = resolved {
             if req.video_vae.is_none() {
                 req.video_vae = p.video_vae.as_deref().map(|rel| resolve_safe_path(root, rel).map(|x| x.display().to_string()).unwrap_or_else(|_| rel.to_string()));
             }
@@ -985,7 +1015,7 @@ fn blocks_override_for(ctx: &DitRouterCtx, p: &ModelPreset) -> Option<TierOverri
 
 async fn handle_models(ctx: DitRouterCtx) -> HttpResponse {
     let snap = ctx.runtime.read().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some(cfg) = &ctx.preset {
+    if let Some(cfg) = ctx.preset_snapshot().as_deref() {
         let root = cfg.models_dir.as_deref().unwrap_or(&ctx.models_dir);
         let data: Vec<_> = cfg.presets.values().map(|p| {
             let is_active = match (snap.active_path.as_deref(), p.model.as_deref()) {
@@ -1045,7 +1075,7 @@ async fn handle_sample(tx: std_mpsc::Sender<DitCmd>, ctx: DitRouterCtx, body: By
         Ok(r) => r,
         Err(e) => return HttpResponse::BadRequest().json(&serde_json::json!({"error": format!("Invalid JSON: {e}")})),
     };
-    let (resolved_model_name, resolved_model_path, blocks_override, require_loaded) = if let Some(cfg) = &ctx.preset {
+    let (resolved_model_name, resolved_model_path, blocks_override, require_loaded) = if let Some(cfg) = ctx.preset_snapshot().as_deref() {
         let (p, target_path) = match resolve_preset_target(&ctx, cfg, req.model.as_deref()) {
             Ok(v) => v,
             Err(r) => return r,
@@ -1093,9 +1123,10 @@ fn parse_model_op(body: &Bytes) -> std::result::Result<ModelOpBody, HttpResponse
 }
 
 async fn handle_model_load(tx: std_mpsc::Sender<DitCmd>, ctx: DitRouterCtx, body: Bytes) -> HttpResponse {
-    let Some(cfg) = &ctx.preset else {
+    let Some(cfg_arc) = ctx.preset_snapshot() else {
         return json_err(ntex::http::StatusCode::NOT_FOUND, "model management requires --models-preset");
     };
+    let cfg = cfg_arc.as_ref();
     let op = match parse_model_op(&body) { Ok(v) => v, Err(r) => return r };
     let (p, path) = match resolve_preset_target(&ctx, cfg, op.model.as_deref()) {
         Ok(v) => v,
@@ -1113,9 +1144,10 @@ async fn handle_model_load(tx: std_mpsc::Sender<DitCmd>, ctx: DitRouterCtx, body
 }
 
 async fn handle_model_unload(tx: std_mpsc::Sender<DitCmd>, ctx: DitRouterCtx, body: Bytes) -> HttpResponse {
-    let Some(cfg) = &ctx.preset else {
+    let Some(cfg_arc) = ctx.preset_snapshot() else {
         return json_err(ntex::http::StatusCode::NOT_FOUND, "model management requires --models-preset");
     };
+    let cfg = cfg_arc.as_ref();
     let op = match parse_model_op(&body) { Ok(v) => v, Err(r) => return r };
     let only_if_path = match op.model.as_deref() {
         Some(alias) => match resolve_preset_target(&ctx, cfg, Some(alias)) {
@@ -1133,6 +1165,78 @@ async fn handle_model_unload(tx: std_mpsc::Sender<DitCmd>, ctx: DitRouterCtx, bo
         Ok(Err(e)) => json_err(ntex::http::StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
         Err(_) => json_err(ntex::http::StatusCode::INTERNAL_SERVER_ERROR, "dit worker dropped command"),
     }
+}
+
+fn validate_preset_paths(cfg: &PresetConfig, cli_models_dir: &Path, is_vae: bool) -> Result<()> {
+    let root = cfg.models_dir.as_deref().unwrap_or(cli_models_dir);
+    for pr in cfg.presets.values() {
+        if !is_vae && pr.modes.iter().any(|m| m.eq_ignore_ascii_case("dit")) {
+            if let Some(rel) = pr.model.as_deref() {
+                resolve_safe_path(root, rel).map_err(|e| anyhow::anyhow!("[{}] model: {e:#}", pr.alias))?;
+            }
+        }
+        if is_vae && pr.modes.iter().any(|m| m.eq_ignore_ascii_case("vae")) {
+            if let Some(rel) = pr.video_vae.as_deref() {
+                resolve_safe_path(root, rel).map_err(|e| anyhow::anyhow!("[{}] video_vae: {e:#}", pr.alias))?;
+            }
+            if let Some(rel) = pr.audio_vae.as_deref() {
+                resolve_safe_path(root, rel).map_err(|e| anyhow::anyhow!("[{}] audio_vae: {e:#}", pr.alias))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn handle_reload_presets(ctx: DitRouterCtx, req: ntex::web::HttpRequest) -> HttpResponse {
+    let Some(src) = &ctx.preset_source else {
+        return json_err(ntex::http::StatusCode::NOT_FOUND, "preset reload requires --models-preset");
+    };
+    let dry_run = req.query_string().split('&').any(|kv| matches!(kv, "dry_run=1" | "dry_run=true"));
+    let _guard = ctx.reload_lock.lock().await;
+    let new_cfg = match PresetConfig::from_path(src, Some(&ctx.models_dir))
+        .and_then(|c| {
+            c.validate_startup_quotas(ctx.models_max, !ctx.models_autoload)?;
+            validate_preset_paths(&c, &ctx.models_dir, ctx.is_vae)?;
+            Ok(c)
+        }) {
+        Ok(c) => c,
+        Err(e) => {
+            return json_err(ntex::http::StatusCode::UNPROCESSABLE_ENTITY, format!("reload-presets rejected (old config preserved): {e:#}"));
+        }
+    };
+    let old_opt = ctx.preset_snapshot();
+    let diff = match &old_opt {
+        Some(old) => old.diff(&new_cfg),
+        None => h3_rs::preset_ini::PresetDiff { added: new_cfg.presets.keys().cloned().collect(), ..Default::default() },
+    };
+    let changed = old_opt.as_ref().map(|o| o.content_hash != new_cfg.content_hash).unwrap_or(true) || diff.has_changes();
+    let stale_loaded = {
+        let rt = ctx.runtime.read().unwrap_or_else(|e| e.into_inner());
+        match (rt.active_model.as_deref(), rt.active_path.as_deref()) {
+            (Some(alias), Some(ap)) => {
+                let root = new_cfg.models_dir.as_deref().unwrap_or(&ctx.models_dir);
+                match new_cfg.presets.get(alias).and_then(|p| p.model.as_deref()).and_then(|rel| resolve_safe_path(root, rel).ok()) {
+                    Some(np) => np.display().to_string() != ap,
+                    None => true,
+                }
+            }
+            _ => false,
+        }
+    };
+    let gen = if !dry_run && changed {
+        *ctx.preset.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(new_cfg));
+        ctx.preset_generation.fetch_add(1, Ordering::SeqCst) + 1
+    } else {
+        ctx.preset_generation.load(Ordering::SeqCst)
+    };
+    HttpResponse::Ok().json(&serde_json::json!({
+        "status": if dry_run { "dry_run" } else if changed { "reloaded" } else { "unchanged" },
+        "dry_run": dry_run,
+        "changed": changed,
+        "generation": gen,
+        "stale_loaded": stale_loaded,
+        "diff": { "added": diff.added, "removed": diff.removed, "changed": diff.changed },
+    }))
 }
 
 #[ntex::main(name = "server_9411", signals = true)]
@@ -1190,7 +1294,11 @@ async fn main() -> std::io::Result<()> {
             status: if is_vae { "vae".to_string() } else { "unloaded".to_string() },
             ..Default::default()
         })),
-        preset: preset.clone(),
+        preset: Arc::new(RwLock::new(preset.clone())),
+        preset_source: args.models_preset.clone(),
+        preset_generation: Arc::new(AtomicU64::new(if preset.is_some() { 1 } else { 0 })),
+        reload_lock: Arc::new(tokio::sync::Mutex::new(())),
+        is_vae,
         models_max: args.models_max,
         models_autoload: !args.no_models_autoload,
         cli_blocks: args.blocks,
@@ -1239,6 +1347,7 @@ async fn main() -> std::io::Result<()> {
         let ctx_s = router_main.clone();
         let ctx_l = router_main.clone();
         let ctx_u = router_main.clone();
+        let ctx_r = router_main.clone();
         let ctx_d = router_main.clone();
         App::new()
             .service(web::resource("/health").to(move || {
@@ -1264,6 +1373,7 @@ async fn main() -> std::io::Result<()> {
             .service(web::resource("/models").route(web::get().to(move || handle_models(ctx_m.clone()))))
             .service(web::resource("/models/load").route(web::post().to(move |body: Bytes| handle_model_load(txd_l.clone(), ctx_l.clone(), body))))
             .service(web::resource("/models/unload").route(web::post().to(move |body: Bytes| handle_model_unload(txd_u.clone(), ctx_u.clone(), body))))
+            .service(web::resource("/models/reload-presets").route(web::post().to(move |req: ntex::web::HttpRequest| handle_reload_presets(ctx_r.clone(), req))))
             .service(web::resource("/sample").route(web::post().to(move |body: Bytes| handle_sample(txd.clone(), ctx_s.clone(), body))))
             .service(web::resource("/decode").route(web::post().to(move |body: Bytes| handle_decode(txv.clone(), ctx_d.clone(), body))))
     })
