@@ -1064,7 +1064,7 @@ impl Dit {
         {
             if prefer_flash && q.device().is_cuda() && matches!(q.dtype(), DType::F16 | DType::BF16) && d <= 256 {
                 let v = qkv.narrow(1, 2 * inner, inner)?.contiguous()?.reshape((s, h, d))?;
-                let o = ops::attention(&q.unsqueeze(0)?, &k.unsqueeze(0)?, &v.unsqueeze(0)?, false)?;
+                let o = ops::attention_with_anchor(&q.unsqueeze(0)?, &k.unsqueeze(0)?, &v.unsqueeze(0)?, false, anchor_len)?;
                 return Ok(o.reshape((s, inner))?);
             }
         }
@@ -1077,7 +1077,7 @@ impl Dit {
         Ok(o.reshape((s, inner))?)
     }
 
-    fn attend_owned(&self, qkv: Tensor, norms: Option<(&Tensor, &Tensor)>, rope: Option<&Tensor>, rot: usize, h: usize, d: usize) -> Result<Tensor> {
+    fn attend_owned(&self, qkv: Tensor, norms: Option<(&Tensor, &Tensor)>, rope: Option<&Tensor>, rot: usize, h: usize, d: usize, anchor_len: Option<usize>) -> Result<Tensor> {
         let s = qkv.dim(0)?;
         let inner = h * d;
         let (qn, kn) = match norms {
@@ -1088,7 +1088,7 @@ impl Dit {
         let k = kernels::qk_norm_rope(&qkv, inner, h, d, kn, rope, rot, self.dtype)?;
         let v = qkv.narrow(1, 2 * inner, inner)?.contiguous()?.reshape((s, h, d))?;
         drop(qkv);
-        let o = ops::attention(&q.unsqueeze(0)?, &k.unsqueeze(0)?, &v.unsqueeze(0)?, false)?;
+        let o = ops::attention_with_anchor(&q.unsqueeze(0)?, &k.unsqueeze(0)?, &v.unsqueeze(0)?, false, anchor_len)?;
         Ok(o.reshape((s, inner))?)
     }
 
@@ -1145,6 +1145,7 @@ impl Dit {
         groups: usize,
         chunk: usize,
         persistent_att: Option<&Tensor>,
+        anchor_len: Option<usize>,
     ) -> Result<AttResult> {
         let (h, d) = (self.cfg.heads, self.cfg.head_dim);
         let (hg, w) = (h / groups, h / groups * d);
@@ -1224,7 +1225,7 @@ impl Dit {
                 {
                     if prefer_flash && q_norm.device().is_cuda() && matches!(q_norm.dtype(), DType::F16 | DType::BF16) && d <= 256 {
                         let v_res = vt.contiguous()?.reshape((s, hg, d))?;
-                        let o = ops::attention(&q_norm.unsqueeze(0)?, &k_norm.unsqueeze(0)?, &v_res.unsqueeze(0)?, false)?;
+                        let o = ops::attention_with_anchor(&q_norm.unsqueeze(0)?, &k_norm.unsqueeze(0)?, &v_res.unsqueeze(0)?, false, anchor_len)?;
                         return Ok(o.reshape((s, w))?);
                     }
                 }
@@ -1232,7 +1233,7 @@ impl Dit {
                     return Ok(crate::attn8::attention_qkv(&q_norm, &k_norm, &vt, 0)?.reshape((s, w))?);
                 }
                 let v_res = vt.contiguous()?.reshape((s, hg, d))?;
-                let o = ops::attention(&q_norm.unsqueeze(0)?, &k_norm.unsqueeze(0)?, &v_res.unsqueeze(0)?, false)?;
+                let o = ops::attention_with_anchor(&q_norm.unsqueeze(0)?, &k_norm.unsqueeze(0)?, &v_res.unsqueeze(0)?, false, anchor_len)?;
                 Ok(o.reshape((s, w))?)
             })?;
             drop((q_norm, k_norm, vt));
@@ -1265,7 +1266,7 @@ impl Dit {
         }
     }
 
-    fn attend_grouped_qkv(&self, qkv: &QLinear, b: &Block, n1: Tensor, r_qkv: &crate::weights::Raw, rope: &Tensor, rot: usize, groups: usize, chunk: usize, persistent_att: Option<&Tensor>) -> Result<AttResult> {
+    fn attend_grouped_qkv(&self, qkv: &QLinear, b: &Block, n1: Tensor, r_qkv: &crate::weights::Raw, rope: &Tensor, rot: usize, groups: usize, chunk: usize, persistent_att: Option<&Tensor>, anchor_len: Option<usize>) -> Result<AttResult> {
         let (h, d) = (self.cfg.heads, self.cfg.head_dim);
         let inner = h * d;
         let (hg, w) = (h / groups, h / groups * d);
@@ -1324,7 +1325,7 @@ impl Dit {
                 {
                     if prefer_flash && q.device().is_cuda() && matches!(q.dtype(), DType::F16 | DType::BF16) && d <= 256 {
                         let v = vt.contiguous()?.reshape((s, hg, d))?;
-                        let o = ops::attention(&q.unsqueeze(0)?, &k.unsqueeze(0)?, &v.unsqueeze(0)?, false)?;
+                        let o = ops::attention_with_anchor(&q.unsqueeze(0)?, &k.unsqueeze(0)?, &v.unsqueeze(0)?, false, anchor_len)?;
                         return Ok(o.reshape((s, w))?);
                     }
                 }
@@ -1332,7 +1333,7 @@ impl Dit {
                     return Ok(crate::attn8::attention_qkv(&q, &k, &vt, 0)?.reshape((s, w))?);
                 }
                 let v = vt.contiguous()?.reshape((s, hg, d))?;
-                let o = ops::attention(&q.unsqueeze(0)?, &k.unsqueeze(0)?, &v.unsqueeze(0)?, false)?;
+                let o = ops::attention_with_anchor(&q.unsqueeze(0)?, &k.unsqueeze(0)?, &v.unsqueeze(0)?, false, anchor_len)?;
                 Ok(o.reshape((s, w))?)
             })?;
             drop((q, k, vt));
@@ -1670,7 +1671,7 @@ impl Dit {
                     Some([r, ..]) => r.clone(),
                     None => qkv.fetch(dev)?,
                 };
-                self.attend_grouped_qkv(qkv, b, n1, &r_qkv, cx.rope, rot, groups, chunk, cx.att_full)?
+                self.attend_grouped_qkv(qkv, b, n1, &r_qkv, cx.rope, rot, groups, chunk, cx.att_full, Some(cx.anchor_len))?
             }
             QkvProj::Fused(qkv) => {
                 let qkv_t = prof::time("qkv linear", dev, || match &raws {
@@ -1678,11 +1679,11 @@ impl Dit {
                     _ => qkv.forward(&n1),
                 })?;
                 drop(n1);
-                let att = prof::time("attention", dev, || self.attend_owned(qkv_t, Some((&b.q_norm, &b.k_norm)), Some(cx.rope), rot, h, d))?;
+                let att = prof::time("attention", dev, || self.attend_owned(qkv_t, Some((&b.q_norm, &b.k_norm)), Some(cx.rope), rot, h, d, Some(cx.anchor_len)))?;
                 AttResult::Gpu(att)
             }
             QkvProj::Factorized { q, k, v } => {
-                self.attend_factorized(q, k, v, b, n1, cx.rope, rot, groups, chunk, cx.att_full)?
+                self.attend_factorized(q, k, v, b, n1, cx.rope, rot, groups, chunk, cx.att_full, Some(cx.anchor_len))?
             }
         };
 
