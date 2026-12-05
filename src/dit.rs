@@ -1104,7 +1104,8 @@ impl Dit {
             if tokens > 95000 { return 28; } else if tokens > 65000 { return 14; } else if tokens > 30000 { return 4; }
         }
         if !crate::attn8::available_arch(&self.dev) && self.dev.is_cuda() && lin.loras.is_empty() && !lin.interleaved && lin.block_scale.is_none() {
-            if crate::kernels::dp4a_attn_supported(&self.dev) && tokens <= 25000 && free_vram_attn > 2_000_000_000 {
+            let max_g1 = if self.dtype == DType::F32 { 12000 } else { 25000 };
+            if crate::kernels::dp4a_attn_supported(&self.dev) && tokens <= max_g1 && free_vram_attn > 2_500_000_000 {
                 return 1;
             }
             let min_g = if free_vram_attn < 3_500_000_000 { 8 } else { 4 };
