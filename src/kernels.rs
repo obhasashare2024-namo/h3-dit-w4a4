@@ -280,6 +280,92 @@ extern "C" __global__ void quant_rows_i8_rot(const void* x, int kind, signed cha
 // base-4 digit of the in-group index: out_p = sum(a) - 2 * a_{3-p}.
 __device__ __forceinline__ float h4(float s, float partner) { return s - 2.f * partner; }
 
+// Warp-level ConvRot rotation + per-row int8 quantization for any dtype (kind 0=F32, 1=F16, 2=BF16).
+// Zero __syncthreads() inside the Hadamard loop + vectorized uint2 (8B) coalesced stores (DEF-417).
+extern "C" __global__ void quant_rows_i8_rot2_any(const void* x, int kind, signed char* q, float* scale, int K) {
+    __shared__ float red[8];
+    const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int G = K / 256;
+    const size_t base = (size_t)r * K;
+    float v[7][8];
+    float m = 0.f;
+    #pragma unroll
+    for (int gi = 0; gi < 7; ++gi) {
+        const int g = warp + gi * 8;
+        if (g >= G) break;
+        const size_t off = base + (size_t)g * 256 + (size_t)lane * 8;
+        float a[8];
+        if (kind == 0) {
+            float4 f0 = *(const float4*)((const float*)x + off);
+            float4 f1 = *(const float4*)((const float*)x + off + 4);
+            a[0] = f0.x; a[1] = f0.y; a[2] = f0.z; a[3] = f0.w;
+            a[4] = f1.x; a[5] = f1.y; a[6] = f1.z; a[7] = f1.w;
+        } else if (kind == 1) {
+            uint4 raw = *(const uint4*)((const u16*)x + off);
+            a[0] = h2f(raw.x & 0xffff); a[1] = h2f(raw.x >> 16); a[2] = h2f(raw.y & 0xffff); a[3] = h2f(raw.y >> 16);
+            a[4] = h2f(raw.z & 0xffff); a[5] = h2f(raw.z >> 16); a[6] = h2f(raw.w & 0xffff); a[7] = h2f(raw.w >> 16);
+        } else {
+            uint4 raw = *(const uint4*)((const u16*)x + off);
+            a[0] = bf2f(raw.x & 0xffff); a[1] = bf2f(raw.x >> 16); a[2] = bf2f(raw.y & 0xffff); a[3] = bf2f(raw.y >> 16);
+            a[4] = bf2f(raw.z & 0xffff); a[5] = bf2f(raw.z >> 16); a[6] = bf2f(raw.w & 0xffff); a[7] = bf2f(raw.w >> 16);
+        }
+        #pragma unroll
+        for (int hb = 0; hb < 8; hb += 4) {
+            float s = a[hb] + a[hb + 1] + a[hb + 2] + a[hb + 3];
+            float b0 = h4(s, a[hb + 3]), b1 = h4(s, a[hb + 2]), b2 = h4(s, a[hb + 1]), b3 = h4(s, a[hb]);
+            a[hb] = b0; a[hb + 1] = b1; a[hb + 2] = b2; a[hb + 3] = b3;
+        }
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            float lo = a[e], hi = a[e + 4];
+            float s = lo + hi;
+            s += __shfl_xor_sync(0xffffffff, s, 1);
+            float plo = __shfl_xor_sync(0xffffffff, hi, 1);
+            float phi = __shfl_xor_sync(0xffffffff, lo, 1);
+            a[e] = h4(s, plo);
+            a[e + 4] = h4(s, phi);
+        }
+        #pragma unroll
+        for (int d = 0; d < 2; ++d) {
+            const int sh = d == 0 ? 1 : 3;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                float s = a[e];
+                s += __shfl_xor_sync(0xffffffff, s, 1 << sh);
+                s += __shfl_xor_sync(0xffffffff, s, 2 << sh);
+                float p = __shfl_xor_sync(0xffffffff, a[e], 3 << sh);
+                a[e] = h4(s, p);
+            }
+        }
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            v[gi][e] = a[e] * (1.f / 16.f);
+            m = fmaxf(m, fabsf(v[gi][e]));
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+    if (lane == 0) red[warp] = m;
+    __syncthreads();
+    float mx = red[0];
+    #pragma unroll
+    for (int i = 1; i < 8; ++i) mx = fmaxf(mx, red[i]);
+    const float s = fmaxf(mx / 127.f, 1e-30f), inv = 1.f / s;
+    if (threadIdx.x == 0) scale[r] = s;
+    #pragma unroll
+    for (int gi = 0; gi < 7; ++gi) {
+        const int g = warp + gi * 8;
+        if (g >= G) break;
+        u32 lo = 0, hi = 0;
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            int qv = __float2int_rn(v[gi][e] * inv);
+            qv = max(-128, min(127, qv)) & 0xff;
+            if (e < 4) lo |= (u32)qv << (8 * e); else hi |= (u32)qv << (8 * (e - 4));
+        }
+        *(uint2*)(q + base + (size_t)g * 256 + (size_t)lane * 8) = make_uint2(lo, hi);
+    }
+}
+
 extern "C" __global__ void quant_rows_i8_rot2(const u16* x, signed char* q, float* scale, int K) {
     __shared__ float red[8];
     const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -355,13 +441,22 @@ extern "C" __global__ void quant_rows_i8_rot2(const u16* x, signed char* q, floa
     }
 }
 
-// per-row symmetric int8 quantization: one block per row
+// per-row symmetric int8 quantization: one block per row (vectorized F32/u32 path when K % 4 == 0)
 extern "C" __global__ void quant_rows_i8(const void* x, int kind, signed char* q, float* scale, int K) {
     __shared__ float red[32];
     int r = blockIdx.x;
     size_t base = (size_t)r * K;
     float m = 0.f;
-    for (int i = threadIdx.x; i < K; i += blockDim.x) m = fmaxf(m, fabsf(ldf(x, kind, base + i)));
+    if (kind == 0 && (K & 3) == 0) {
+        const float4* xf = (const float4*)((const float*)x + base);
+        const int K4 = K >> 2;
+        for (int i = threadIdx.x; i < K4; i += blockDim.x) {
+            float4 v = xf[i];
+            m = fmaxf(m, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+        }
+    } else {
+        for (int i = threadIdx.x; i < K; i += blockDim.x) m = fmaxf(m, fabsf(ldf(x, kind, base + i)));
+    }
     for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
     if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = m;
     __syncthreads();
@@ -374,9 +469,23 @@ extern "C" __global__ void quant_rows_i8(const void* x, int kind, signed char* q
     float s = fmaxf(red[0] / 127.f, 1e-30f);
     if (threadIdx.x == 0) scale[r] = s;
     float inv = 1.f / s;
-    for (int i = threadIdx.x; i < K; i += blockDim.x) {
-        float v = rintf(ldf(x, kind, base + i) * inv);
-        q[base + i] = (signed char)fminf(fmaxf(v, -128.f), 127.f);
+    if (kind == 0 && (K & 3) == 0) {
+        const float4* xf = (const float4*)((const float*)x + base);
+        u32* q4 = (u32*)(q + base);
+        const int K4 = K >> 2;
+        for (int i = threadIdx.x; i < K4; i += blockDim.x) {
+            float4 v = xf[i];
+            int q0 = max(-128, min(127, __float2int_rn(v.x * inv))) & 0xff;
+            int q1 = max(-128, min(127, __float2int_rn(v.y * inv))) & 0xff;
+            int q2 = max(-128, min(127, __float2int_rn(v.z * inv))) & 0xff;
+            int q3 = max(-128, min(127, __float2int_rn(v.w * inv))) & 0xff;
+            q4[i] = (u32)q0 | ((u32)q1 << 8) | ((u32)q2 << 16) | ((u32)q3 << 24);
+        }
+    } else {
+        for (int i = threadIdx.x; i < K; i += blockDim.x) {
+            float v = rintf(ldf(x, kind, base + i) * inv);
+            q[base + i] = (signed char)fminf(fmaxf(v, -128.f), 127.f);
+        }
     }
 }
 
@@ -4177,8 +4286,9 @@ impl CustomOp2 for Int8Linear {
         // 1. quantize rows
         let q = unsafe { dev.alloc::<u8>(m * k)? };
         let xs = unsafe { dev.alloc::<f32>(m)? };
+        let rot2 = self.rotate && k % 256 == 0 && k / 256 <= 56 && std::env::var("H3_ROT2").map(|v| v != "0").unwrap_or(true);
         let rot = self.rotate && k % 256 == 0 && k / 256 <= 64;
-        let quant = dev.get_or_load_custom_func(if rot { "quant_rows_i8_rot" } else { "quant_rows_i8" }, MODULE, ptx_for(&dev)?)?;
+        let quant = dev.get_or_load_custom_func(if rot2 { "quant_rows_i8_rot2_any" } else if rot { "quant_rows_i8_rot" } else { "quant_rows_i8" }, MODULE, ptx_for(&dev)?)?;
         let (qp, _g1) = q.device_ptr(&stream);
         let (sp, _g2) = xs.device_ptr(&stream);
         let xp = dev_ptr(x, xl)?;
@@ -4639,19 +4749,15 @@ pub(crate) fn quant_rows_raw(
     let stream = dev.cuda_stream();
     let q = unsafe { dev.alloc::<u8>(m * k)? };
     let xs = unsafe { dev.alloc::<f32>(m)? };
-    let rot2 = rotate && kind_code == 2 && k % 256 == 0 && k / 256 <= 56;
-    let name = if rot2 { "quant_rows_i8_rot2" } else if rotate { "quant_rows_i8_rot" } else { "quant_rows_i8" };
+    let rot2 = rotate && k % 256 == 0 && k / 256 <= 56;
+    let name = if rot2 { "quant_rows_i8_rot2_any" } else if rotate { "quant_rows_i8_rot" } else { "quant_rows_i8" };
     let f = dev.get_or_load_custom_func(name, MODULE, ptx_for(&dev)?)?;
     {
         let (qp, _a) = q.device_ptr(&stream);
         let (sp, _b) = xs.device_ptr(&stream);
         let ki = k as i32;
         let mut b = f.builder();
-        if rot2 {
-            b.arg(&x_ptr).arg(&qp).arg(&sp).arg(&ki);
-        } else {
-            b.arg(&x_ptr).arg(&kind_code).arg(&qp).arg(&sp).arg(&ki);
-        }
+        b.arg(&x_ptr).arg(&kind_code).arg(&qp).arg(&sp).arg(&ki);
         unsafe { b.launch(LaunchConfig { grid_dim: (m as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.w()?;
     }
     Ok((q, xs))
@@ -7075,6 +7181,15 @@ mod int8_dp4a_tests {
             let y_ref = xr.matmul(&w_deq.t()?)?.broadcast_add(&bias)?;
 
             let y_dp4a = int8_linear_ex(&xr, &w_u8, &scale, Some(&bias), DType::F32, false, false)?;
+            let y_dp4a_rot = int8_linear_ex(&x, &w_u8, &scale, Some(&bias), DType::F32, false, true)?;
+            {
+                let drv = y_dp4a_rot.flatten_all()?.to_vec1::<f32>()?;
+                let rv2 = y_ref.flatten_all()?.to_vec1::<f32>()?;
+                let mut d2 = 0f64; let mut nr2 = 0f64; let mut nd2 = 0f64;
+                for (&a, &b) in rv2.iter().zip(&drv) { d2 += (a as f64)*(b as f64); nr2 += (a as f64)*(a as f64); nd2 += (b as f64)*(b as f64); }
+                let cos_rot = d2 / (nr2.sqrt() * nd2.sqrt() + 1e-12);
+                assert!(cos_rot >= 0.9999, "fused rot2_any cos below 0.9999: {cos_rot}");
+            }
 
             let rv = y_ref.flatten_all()?.to_vec1::<f32>()?;
             let dv = y_dp4a.flatten_all()?.to_vec1::<f32>()?;
@@ -7128,7 +7243,15 @@ mod int8_dp4a_tests {
             }
             dev.synchronize()?;
             let dp4a_ms = t1.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
-            println!("[int8_dp4a bench M={} K={} N={}] f32_cublas={:.2}ms int8_dp4a={:.2}ms speedup={:.2}x", m, k, n, f32_ms, dp4a_ms, f32_ms / dp4a_ms);
+            let _ = int8_linear_ex(&x, &w_u8, &scale, None, DType::F32, false, true)?;
+            dev.synchronize()?;
+            let t2 = std::time::Instant::now();
+            for _ in 0..iters {
+                let _ = int8_linear_ex(&x, &w_u8, &scale, None, DType::F32, false, true)?;
+            }
+            dev.synchronize()?;
+            let dp4a_rot_ms = t2.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+            println!("[int8_dp4a bench M={} K={} N={}] f32_cublas={:.2}ms int8_dp4a={:.2}ms int8_dp4a_rot={:.2}ms speedup={:.2}x", m, k, n, f32_ms, dp4a_ms, dp4a_rot_ms, f32_ms / dp4a_ms);
         }
         Ok(())
     }
