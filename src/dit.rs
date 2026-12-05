@@ -439,6 +439,7 @@ pub(crate) struct StepCtx<'a> {
     pub rope: &'a Tensor,
     pub u: usize,
     pub att_full: Option<&'a Tensor>,
+    pub anchor_len: usize,
 }
 
 struct RefinerBlock {
@@ -2434,7 +2435,7 @@ impl Dit {
         } else {
             None
         };
-        let cx = StepCtx { t_emb: &t_emb, curve, idx: &idx, rope: &run.rope, u: unique.len(), att_full: persistent_att_full.as_ref() };
+        let cx = StepCtx { t_emb: &t_emb, curve, idx: &idx, rope: &run.rope, u: unique.len(), att_full: persistent_att_full.as_ref(), anchor_len: run.anchor_len() };
         #[cfg(feature = "cuda")]
         if let Some(engine) = &self.streaming {
             let step_id = engine.begin_step_and_prime()?;

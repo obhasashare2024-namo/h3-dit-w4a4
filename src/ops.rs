@@ -314,16 +314,26 @@ pub fn gelu_erf(x: &Tensor) -> Result<Tensor> {
 /// Scaled dot-product attention on `[B, S, H, D]` tensors (k/v may have fewer heads: GQA).
 /// Returns `[B, S, H, D]`.
 pub fn attention(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool) -> Result<Tensor> {
+    attention_with_anchor(q, k, v, causal, None)
+}
+
+pub fn attention_with_anchor(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool, default_anchor: Option<usize>) -> Result<Tensor> {
     #[cfg(feature = "mlx")]
     if q.device().is_metal() { return crate::apple::attention(q, k, v, causal); }
     let d = q.dim(D::Minus1)?;
     let scale = 1.0 / (d as f32).sqrt();
 
     if let Ok(def107_val) = std::env::var("H3_DEF107_ANCHOR") {
+        let fallback_anchor = default_anchor.unwrap_or(6801);
         let (p_global, window) = if let Some((p_str, w_str)) = def107_val.split_once(',') {
-            (p_str.parse::<usize>().unwrap_or(6801), w_str.parse::<usize>().unwrap_or(8192))
+            let p = if p_str.trim().eq_ignore_ascii_case("auto") {
+                fallback_anchor
+            } else {
+                p_str.trim().parse::<usize>().unwrap_or(fallback_anchor)
+            };
+            (p, w_str.trim().parse::<usize>().unwrap_or(8192))
         } else {
-            (6801, def107_val.parse::<usize>().unwrap_or(8192))
+            (fallback_anchor, def107_val.trim().parse::<usize>().unwrap_or(8192))
         };
         #[cfg(feature = "flash-attn")]
         if q.device().is_cuda() && matches!(q.dtype(), DType::F16 | DType::BF16) && d <= 256 {
@@ -870,6 +880,18 @@ mod tests {
                 assert!(err < 1e-4 && cos > 0.999999, "[{tag}] DEF-107 mismatch (sq={sq}, sk={sk}, p={p_global}, causal={causal}): err={err}, cos={cos}");
             }
         }
+        // Verify DEF-416 dynamic anchor_len wiring when H3_DEF107_ANCHOR=auto,64
+        let prev_def107 = std::env::var("H3_DEF107_ANCHOR").ok();
+        std::env::set_var("H3_DEF107_ANCHOR", "auto,64");
+        let dev = Device::Cpu;
+        let q = Tensor::randn(0.0f32, 1.0, (1, 300, 4, 16), &dev)?;
+        let k = Tensor::randn(0.0f32, 1.0, (1, 300, 4, 16), &dev)?;
+        let v = Tensor::randn(0.0f32, 1.0, (1, 300, 4, 16), &dev)?;
+        let got = attention_with_anchor(&q, &k, &v, false, Some(128))?;
+        let ref_out = attention_def107_fallback(&q, &k, &v, scale, false, 128, 64)?;
+        let (err, cos) = err_stats(&got, &ref_out)?;
+        assert!(err < 1e-6 && cos > 0.999999, "auto anchor mismatch: err={err}, cos={cos}");
+        match prev_def107 { Some(v) => std::env::set_var("H3_DEF107_ANCHOR", v), None => std::env::remove_var("H3_DEF107_ANCHOR") }
         match prev_dp4a { Some(v) => std::env::set_var("H3_ATTN_DP4A", v), None => std::env::remove_var("H3_ATTN_DP4A") }
         Ok(())
     }

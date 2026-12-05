@@ -7253,6 +7253,34 @@ mod int8_dp4a_tests {
             let dp4a_rot_ms = t2.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
             println!("[int8_dp4a bench M={} K={} N={}] f32_cublas={:.2}ms int8_dp4a={:.2}ms int8_dp4a_rot={:.2}ms speedup={:.2}x", m, k, n, f32_ms, dp4a_ms, dp4a_rot_ms, f32_ms / dp4a_ms);
         }
+        // DEF-418: Golden swiglu + fused rotation parity (nan=0, cos >= 0.9999)
+        {
+            let (m, k, f) = (64usize, 512usize, 256usize);
+            let w_f = Tensor::randn(0f32, 0.4f32, (2 * f, k), &dev)?;
+            let scale = (&w_f.abs()?.max_keepdim(1)? / 127.0f64)?.clamp(1e-30, f64::MAX)?.contiguous()?;
+            let qf = w_f.broadcast_div(&scale)?.round()?.clamp(-127.0, 127.0)?;
+            let w_u8 = qf.ge(0.0)?.where_cond(&qf, &(&qf + 256.0)?)?.to_dtype(DType::U8)?.contiguous()?;
+            let bias = Tensor::randn(0f32, 0.05f32, (2 * f,), &dev)?;
+            let x = Tensor::randn(0f32, 0.8f32, (m, k), &dev)?;
+
+            let xr = crate::weights::rotate_activation(&x, 256)?;
+            let w_deq = dequant_i8(&w_u8, &scale, DType::F32)?;
+            let lin_ref = xr.matmul(&w_deq.t()?)?.broadcast_add(&bias)?;
+            let y_ref = crate::ops::swiglu(&lin_ref)?;
+
+            let y_fused = int8_linear_ex(&x, &w_u8, &scale, Some(&bias), DType::F32, true, true)?;
+            let rv = y_ref.flatten_all()?.to_vec1::<f32>()?;
+            let fv = y_fused.flatten_all()?.to_vec1::<f32>()?;
+            let nans = fv.iter().filter(|v| !v.is_finite()).count();
+            let mut dot = 0f64; let mut nr = 0f64; let mut nf = 0f64;
+            for (&a, &b) in rv.iter().zip(&fv) {
+                dot += (a as f64) * (b as f64); nr += (a as f64) * (a as f64); nf += (b as f64) * (b as f64);
+            }
+            let cos = dot / (nr.sqrt() * nf.sqrt() + 1e-12);
+            println!("[DEF-418 swiglu+rot golden M={} K={} F={}] nan={} cos={:.8}", m, k, f, nans, cos);
+            assert_eq!(nans, 0);
+            assert!(cos >= 0.9999, "swiglu+rot golden cos below 0.9999: {cos}");
+        }
         Ok(())
     }
 }
