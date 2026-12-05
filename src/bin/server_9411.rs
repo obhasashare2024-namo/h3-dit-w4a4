@@ -925,9 +925,14 @@ async fn handle_decode(tx: std_mpsc::Sender<DecodeJob>, ctx: DitRouterCtx, body:
         Err(e) => return HttpResponse::BadRequest().json(&serde_json::json!({"error": format!("Invalid JSON: {e}")})),
     };
     if let Some(cfg) = &ctx.preset {
+        let root = cfg.models_dir.as_deref().unwrap_or(&ctx.models_dir);
         if let Ok(p) = cfg.resolve_request("vae", req.dit_hint.as_deref()) {
-            if req.video_vae.is_none() { req.video_vae = p.video_vae.clone(); }
-            if req.audio_vae.is_none() { req.audio_vae = p.audio_vae.clone(); }
+            if req.video_vae.is_none() {
+                req.video_vae = p.video_vae.as_deref().map(|rel| resolve_safe_path(root, rel).map(|x| x.display().to_string()).unwrap_or_else(|_| rel.to_string()));
+            }
+            if req.audio_vae.is_none() {
+                req.audio_vae = p.audio_vae.as_deref().map(|rel| resolve_safe_path(root, rel).map(|x| x.display().to_string()).unwrap_or_else(|_| rel.to_string()));
+            }
             if req.video_device.is_none() { req.video_device = p.video_device.clone(); }
             if req.audio_device.is_none() { req.audio_device = p.audio_device.clone(); }
         }
