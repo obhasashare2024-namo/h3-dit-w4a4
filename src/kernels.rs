@@ -3622,6 +3622,212 @@ extern "C" __global__ void na3d_fwd(
 }
 
 
+extern "C" __global__ void na3d_fwd_d64_quad2x2(
+    const void* __restrict__ Q,
+    const void* __restrict__ K,
+    const void* __restrict__ V,
+    int in_kind,
+    void* __restrict__ O,
+    int out_kind,
+    int B, int T, int H, int W, int NH, int D,
+    int kt, int kh, int kw, int causal_mask, float scale
+) {
+    int lane = threadIdx.x & 31;
+
+    // H_pairs = ceil(H/2), W_pairs = ceil(W/2)
+    unsigned long long H_pairs = (unsigned long long)((H + 1) >> 1);
+    unsigned long long W_pairs = (unsigned long long)((W + 1) >> 1);
+    unsigned long long total_quads =
+        (unsigned long long)B * T * H_pairs * W_pairs * NH;
+    unsigned long long quad_id =
+        (((unsigned long long)blockIdx.x * blockDim.x) + threadIdx.x) >> 5;
+    if (quad_id >= total_quads) return;
+
+    unsigned long long rem = quad_id;
+    int head  = (int)(rem % (unsigned long long)NH); rem /= (unsigned long long)NH;
+    int wpair = (int)(rem % W_pairs);                rem /= W_pairs;
+    int hpair = (int)(rem % H_pairs);                rem /= H_pairs;
+    int tq    = (int)(rem % (unsigned long long)T);  rem /= (unsigned long long)T;
+    int b     = (int)rem;
+
+    int hq0 = hpair * 2;
+    int hq1 = hq0 + 1;
+    int wq0 = wpair * 2;
+    int wq1 = wq0 + 1;
+    bool has_h1 = (hq1 < H);
+    bool has_w1 = (wq1 < W);
+
+    int cmask_t = (causal_mask >> 0) & 1;
+    int cmask_h = (causal_mask >> 1) & 1;
+    int cmask_w = (causal_mask >> 2) & 1;
+
+    int ts, te, hs0, he0, hs1, he1, w0s, w0e, w1s, w1e;
+    na3d_axis_bounds(tq,  T, kt, cmask_t, ts,  te);
+    na3d_axis_bounds(hq0, H, kh, cmask_h, hs0, he0);
+    na3d_axis_bounds(wq0, W, kw, cmask_w, w0s, w0e);
+    if (has_h1) { na3d_axis_bounds(hq1, H, kh, cmask_h, hs1, he1); }
+    else        { hs1 = hs0; he1 = he0; }
+    if (has_w1) { na3d_axis_bounds(wq1, W, kw, cmask_w, w1s, w1e); }
+    else        { w1s = w0s; w1e = w0e; }
+
+    int hs_union = (hs0 < hs1) ? hs0 : hs1;
+    int he_union = (he0 > he1) ? he0 : he1;
+    int ws_union = (w0s < w1s) ? w0s : w1s;
+    int we_union = (w0e > w1e) ? w0e : w1e;
+
+    // Base for (hq0, wq0). Others by stride.
+    size_t base00 = (((((size_t)b * T + tq) * H + hq0) * W + wq0) * NH + head) * D;
+    size_t NH_D   = (size_t)NH * D;
+    size_t W_NH_D = (size_t)W * NH_D;
+    size_t base01 = base00 + NH_D;
+    size_t base10 = base00 + W_NH_D;
+    size_t base11 = base10 + NH_D;
+
+    bool has_q0 = true;
+    bool has_q1 = has_w1;
+    bool has_q2 = has_h1;
+    bool has_q3 = has_h1 && has_w1;
+
+    int d0 = lane;
+    int d1 = lane + 32;
+
+    // ---- Query loads (2 floats per query per lane) --------------------------
+    float q0a = 0.f, q0b = 0.f;
+    float q1a = 0.f, q1b = 0.f;
+    float q2a = 0.f, q2b = 0.f;
+    float q3a = 0.f, q3b = 0.f;
+
+    if (d0 < D) {
+        q0a = ldf(Q, in_kind, base00 + (size_t)d0);
+        if (has_q1) q1a = ldf(Q, in_kind, base01 + (size_t)d0);
+        if (has_q2) q2a = ldf(Q, in_kind, base10 + (size_t)d0);
+        if (has_q3) q3a = ldf(Q, in_kind, base11 + (size_t)d0);
+    }
+    if (d1 < D) {
+        q0b = ldf(Q, in_kind, base00 + (size_t)d1);
+        if (has_q1) q1b = ldf(Q, in_kind, base01 + (size_t)d1);
+        if (has_q2) q2b = ldf(Q, in_kind, base10 + (size_t)d1);
+        if (has_q3) q3b = ldf(Q, in_kind, base11 + (size_t)d1);
+    }
+
+    const float NEG_INF = __int_as_float((int)0xff800000);
+    float m0 = NEG_INF, m1 = NEG_INF, m2 = NEG_INF, m3 = NEG_INF;
+    float l0 = 0.f,     l1 = 0.f,     l2 = 0.f,     l3 = 0.f;
+    float o0a = 0.f, o0b = 0.f;
+    float o1a = 0.f, o1b = 0.f;
+    float o2a = 0.f, o2b = 0.f;
+    float o3a = 0.f, o3b = 0.f;
+
+    // ---- Main KV loop -------------------------------------------------------
+    #pragma unroll 1
+    for (int it = ts; it < te; ++it) {
+        for (int ih = hs_union; ih < he_union; ++ih) {
+            bool h_in0 = (ih >= hs0) & (ih < he0);
+            bool h_in1 = has_h1 & (ih >= hs1) & (ih < he1);
+            if (!(h_in0 | h_in1)) continue;
+
+            for (int iw = ws_union; iw < we_union; ++iw) {
+                bool w_in0 = (iw >= w0s) & (iw < w0e);
+                bool w_in1 = has_w1 & (iw >= w1s) & (iw < w1e);
+                if (!(w_in0 | w_in1)) continue;
+
+                bool in_q0 = h_in0 & w_in0;
+                bool in_q1 = h_in0 & w_in1;
+                bool in_q2 = h_in1 & w_in0;
+                bool in_q3 = h_in1 & w_in1;
+                // (h_any & w_any) guarantees at least one in_qk is true.
+
+                size_t kv_base =
+                    (((((size_t)b * T + it) * H + ih) * W + iw) * NH + head) * D;
+
+                // K and V issued back-to-back: latencies overlap.
+                float k0 = 0.f, k1 = 0.f, vv0 = 0.f, vv1 = 0.f;
+                if (d0 < D) k0  = ldf(K, in_kind, kv_base + (size_t)d0);
+                if (d1 < D) k1  = ldf(K, in_kind, kv_base + (size_t)d1);
+                if (d0 < D) vv0 = ldf(V, in_kind, kv_base + (size_t)d0);
+                if (d1 < D) vv1 = ldf(V, in_kind, kv_base + (size_t)d1);
+
+                if (in_q0) {
+                    float dot = q0a * k0 + q0b * k1;
+                    #pragma unroll
+                    for (int off = 16; off >= 1; off >>= 1)
+                        dot += __shfl_xor_sync(0xffffffffu, dot, off);
+                    float score = dot * scale;
+                    float mn = (m0 == NEG_INF || score > m0) ? score : m0;
+                    float a  = (m0 == NEG_INF) ? 0.0f : __expf(m0 - mn);
+                    float p  = __expf(score - mn);
+                    l0 = l0 * a + p;
+                    m0 = mn;
+                    o0a = o0a * a + p * vv0;
+                    o0b = o0b * a + p * vv1;
+                }
+                if (in_q1) {
+                    float dot = q1a * k0 + q1b * k1;
+                    #pragma unroll
+                    for (int off = 16; off >= 1; off >>= 1)
+                        dot += __shfl_xor_sync(0xffffffffu, dot, off);
+                    float score = dot * scale;
+                    float mn = (m1 == NEG_INF || score > m1) ? score : m1;
+                    float a  = (m1 == NEG_INF) ? 0.0f : __expf(m1 - mn);
+                    float p  = __expf(score - mn);
+                    l1 = l1 * a + p;
+                    m1 = mn;
+                    o1a = o1a * a + p * vv0;
+                    o1b = o1b * a + p * vv1;
+                }
+                if (in_q2) {
+                    float dot = q2a * k0 + q2b * k1;
+                    #pragma unroll
+                    for (int off = 16; off >= 1; off >>= 1)
+                        dot += __shfl_xor_sync(0xffffffffu, dot, off);
+                    float score = dot * scale;
+                    float mn = (m2 == NEG_INF || score > m2) ? score : m2;
+                    float a  = (m2 == NEG_INF) ? 0.0f : __expf(m2 - mn);
+                    float p  = __expf(score - mn);
+                    l2 = l2 * a + p;
+                    m2 = mn;
+                    o2a = o2a * a + p * vv0;
+                    o2b = o2b * a + p * vv1;
+                }
+                if (in_q3) {
+                    float dot = q3a * k0 + q3b * k1;
+                    #pragma unroll
+                    for (int off = 16; off >= 1; off >>= 1)
+                        dot += __shfl_xor_sync(0xffffffffu, dot, off);
+                    float score = dot * scale;
+                    float mn = (m3 == NEG_INF || score > m3) ? score : m3;
+                    float a  = (m3 == NEG_INF) ? 0.0f : __expf(m3 - mn);
+                    float p  = __expf(score - mn);
+                    l3 = l3 * a + p;
+                    m3 = mn;
+                    o3a = o3a * a + p * vv0;
+                    o3b = o3b * a + p * vv1;
+                }
+            }
+        }
+    }
+
+    // ---- Store --------------------------------------------------------------
+    float inv_l0 = (l0 > 1e-38f) ? (1.0f / l0) : 0.0f;
+    float inv_l1 = (l1 > 1e-38f) ? (1.0f / l1) : 0.0f;
+    float inv_l2 = (l2 > 1e-38f) ? (1.0f / l2) : 0.0f;
+    float inv_l3 = (l3 > 1e-38f) ? (1.0f / l3) : 0.0f;
+
+    if (d0 < D) {
+        stf(O, out_kind, base00 + (size_t)d0, o0a * inv_l0);
+        if (has_q1) stf(O, out_kind, base01 + (size_t)d0, o1a * inv_l1);
+        if (has_q2) stf(O, out_kind, base10 + (size_t)d0, o2a * inv_l2);
+        if (has_q3) stf(O, out_kind, base11 + (size_t)d0, o3a * inv_l3);
+    }
+    if (d1 < D) {
+        stf(O, out_kind, base00 + (size_t)d1, o0b * inv_l0);
+        if (has_q1) stf(O, out_kind, base01 + (size_t)d1, o1b * inv_l1);
+        if (has_q2) stf(O, out_kind, base10 + (size_t)d1, o2b * inv_l2);
+        if (has_q3) stf(O, out_kind, base11 + (size_t)d1, o3b * inv_l3);
+    }
+}
+
+
 extern "C" __global__ void snake_beta(
     const void* __restrict__ x, int xkind,
     const float* __restrict__ alpha,
@@ -6845,7 +7051,9 @@ pub fn na3d_fwd(
         let out = Tensor::zeros((b, t, h, w, nh, d), dt, qc.device())?;
         let total_q = b * t * h * w * nh;
         if total_q == 0 { return Ok(out); }
-        let func = cuda_dev.get_or_load_custom_func("na3d_fwd", MODULE, ptx_for(cuda_dev)?)?;
+        let use_quad = d <= 64;
+        let kname = if use_quad { "na3d_fwd_d64_quad2x2" } else { "na3d_fwd" };
+        let func = cuda_dev.get_or_load_custom_func(kname, MODULE, ptx_for(cuda_dev)?)?;
         let (qp, kp_d, vp, op) = (tensor_dev_ptr(&qc)?, tensor_dev_ptr(&kc)?, tensor_dev_ptr(&vc)?, tensor_dev_ptr(&out)?);
         let cm = (if causal.0 { 1i32 } else { 0 }) | (if causal.1 { 2 } else { 0 }) | (if causal.2 { 4 } else { 0 });
         let (bi, ti, hi, wi, nhi, di) = (b as i32, t as i32, h as i32, w as i32, nh as i32, d as i32);
@@ -6855,8 +7063,8 @@ pub fn na3d_fwd(
            .arg(&bi).arg(&ti).arg(&hi).arg(&wi).arg(&nhi).arg(&di)
            .arg(&kti).arg(&khi).arg(&kwi).arg(&cm).arg(&scale);
         let w_pairs = w.div_ceil(2);
-        let total_pairs = b * t * h * w_pairs * nh;
-        let grid_x = total_pairs.div_ceil(8) as u32;
+        let total_warps = if use_quad { b * t * h.div_ceil(2) * w_pairs * nh } else { b * t * h * w_pairs * nh };
+        let grid_x = total_warps.div_ceil(8) as u32;
         unsafe {
             bld.launch(LaunchConfig { grid_dim: (grid_x, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
         }.w()?;
@@ -6976,6 +7184,7 @@ pub fn mmq_dp4a_q4k_q6k_stats(dev: &candle_core::CudaDevice) -> Result<Vec<(&'st
         "gemm_q6_k_dp4a_bn128",
         "rope_ltx25",
         "na3d_fwd",
+        "na3d_fwd_d64_quad2x2",
         "snake_beta",
     ] {
         let f = dev.get_or_load_custom_func(name, MODULE, ptx)?;
