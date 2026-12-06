@@ -28,6 +28,7 @@ pub mod kernels;
 pub mod lora;
 pub mod media;
 pub mod ops;
+pub mod p3_shadow;
 pub mod pipeline;
 pub mod progress;
 pub mod radial_mask;

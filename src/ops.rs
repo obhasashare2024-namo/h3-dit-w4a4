@@ -381,7 +381,9 @@ pub fn attention_with_anchor(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool, d
         }
     }
 
-    attention_fallback(q, k, v, scale, causal)
+    let out = attention_fallback(q, k, v, scale, causal)?;
+    crate::p3_shadow::p3_shadow_hook(q, k, v, &out, scale as f64, crate::p3_shadow::P3Layout::Bshd);
+    Ok(out)
 }
 
 fn expand_kv_f32(t: &Tensor, rep: usize) -> Result<Tensor> {

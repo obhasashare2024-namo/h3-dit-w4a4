@@ -158,6 +158,7 @@ pub fn sample_denoised(
         old_sigma_down = Some(s_next);
         on_step(i + 1, n)?;
         crate::dit::prof::dump();
+        crate::p3_shadow::p3_shadow_log_step(i);
     }
     let (denoised_v, mut denoised_a) = last.ok_or_else(|| anyhow::anyhow!("sigma schedule needs at least 2 values"))?;
     if sampler == Sampler::ResMultistep {
