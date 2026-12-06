@@ -382,7 +382,7 @@ pub fn attention_with_anchor(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool, d
     }
 
     let out = attention_fallback(q, k, v, scale, causal)?;
-    crate::p3_shadow::p3_shadow_hook(q, k, v, &out, scale as f64, crate::p3_shadow::P3Layout::Bshd);
+    crate::p3_shadow::p3_shadow_hook(q, k, v);
     Ok(out)
 }
 
