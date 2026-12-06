@@ -4799,6 +4799,11 @@ pub fn can_fuse_rotation_dev_opt(dev: &candle_core::Device, k: usize, group: usi
 }
 
 /// Device-aware ConvRot fusion: auto-enabled on Pascal/Turing cc < 75 (sm_61), off by default on sm_75+.
+/// FlashAttention requires sm_80+; reject Pascal/Turing (cc < 80) so candle-flash-attn never corrupts output.
+pub fn supports_flash_attn(dev: &candle_core::Device) -> bool {
+    dev.is_cuda() && crate::attn8::arch_of_device(dev).map_or(false, |(_, c)| c >= 80)
+}
+
 pub fn can_fuse_rotation_dev(dev: &candle_core::Device, k: usize, group: usize) -> bool {
     can_fuse_rotation_dev_opt(dev, k, group, None)
 }
@@ -7708,6 +7713,61 @@ mod quant_telemetry_tests {
         assert_eq!(tel.nan_inf_rows, 1, "expected 1 NaN row: {tel:?}");
         assert_eq!(tel.zero_rows, 1, "expected 1 zero row: {tel:?}");
         assert_eq!(tel.high_crest_rows, 1, "expected 1 high-crest row: {tel:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_def426_49307_isolation() -> anyhow::Result<()> {
+        let Ok(dev) = candle_core::Device::new_cuda(0) else { return Ok(()); };
+        let s = 49307usize;
+        // 1. to_scaled_f16 / from_scaled_f16 on (49307, 6144)
+        let x = Tensor::randn(0.0f32, 1.0f32, (s, 6144), &dev)?;
+        let sf = to_scaled_f16(&x)?;
+        let xr = from_scaled_f16(&sf)?;
+        let xv = x.flatten_all()?.to_vec1::<f32>()?;
+        let xrv = xr.flatten_all()?.to_vec1::<f32>()?;
+        let dot: f64 = xv.iter().zip(&xrv).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+        let na: f64 = xv.iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>().sqrt();
+        let nb: f64 = xrv.iter().map(|&b| (b as f64) * (b as f64)).sum::<f64>().sqrt();
+        println!("[DEF-426] scaled_f16(49307,6144) cos={:.8} std_in={:.4} std_out={:.4}", dot / (na * nb), na / (xv.len() as f64).sqrt(), nb / (xrv.len() as f64).sqrt());
+
+        // 2. flash_attn_dp4a_d128_lse full-dense at s=49307, h=1, d=128
+        let q = Tensor::randn(0.0f32, 1.0f32, (1, s, 1, 128), &dev)?.to_dtype(DType::F16)?;
+        let k = Tensor::randn(0.0f32, 1.0f32, (1, s, 1, 128), &dev)?.to_dtype(DType::F16)?;
+        let v = Tensor::randn(0.0f32, 1.0f32, (1, s, 1, 128), &dev)?.to_dtype(DType::F16)?;
+        let scale = 1.0f32 / (128.0f32).sqrt();
+        let (out, _lse) = flash_attn_dp4a_d128_lse(&q, &k, &v, scale, false, None, 0, 0, s, s)?;
+        let q0 = q.narrow(1, 0, 16)?.squeeze(0)?.squeeze(1)?.to_dtype(DType::F32)?; // [16, 128]
+        let kf = k.squeeze(0)?.squeeze(1)?.to_dtype(DType::F32)?; // [s, 128]
+        let vf = v.squeeze(0)?.squeeze(1)?.to_dtype(DType::F32)?; // [s, 128]
+        let scores = (q0.matmul(&kf.t()?)? * (scale as f64))?;
+        let probs = candle_nn::ops::softmax_last_dim(&scores)?;
+        let ref0 = probs.matmul(&vf)?;
+        let got0 = out.narrow(1, 0, 16)?.squeeze(0)?.squeeze(1)?.to_dtype(DType::F32)?;
+        let rv = ref0.flatten_all()?.to_vec1::<f32>()?;
+        let gv = got0.flatten_all()?.to_vec1::<f32>()?;
+        let dot2: f64 = rv.iter().zip(&gv).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+        let nr: f64 = rv.iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>().sqrt();
+        let ng: f64 = gv.iter().map(|&b| (b as f64) * (b as f64)).sum::<f64>().sqrt();
+        println!("[DEF-426] flash_attn_dp4a_d128_lse(s=49307,w=None) cos={:.8} std_ref={:.4} std_got={:.4}", dot2 / (nr * ng), nr / (rv.len() as f64).sqrt(), ng / (gv.len() as f64).sqrt());
+
+        // 3. PinnedAttBuffer write_group_async + fetch_chunk_gathered at s=49307, g=4, w=1536
+        let pbuf = crate::pinned_att::PinnedAttBuffer::new(s, 4, 1536, 4)?;
+        let mut refs = Vec::new();
+        for g in 0..4 {
+            let og = Tensor::randn(0.0f32, 1.0f32, (s, 1536), &dev)?;
+            pbuf.write_group_async(g, &og)?;
+            refs.push(og);
+        }
+        dev.synchronize()?;
+        let n = 4096usize;
+        let staging = Tensor::zeros((4, n, 1536), DType::F32, &dev)?;
+        let dst = Tensor::zeros((n, 6144), DType::F32, &dev)?;
+        pbuf.fetch_chunk_gathered(0, n, &staging, &dst)?;
+        dev.synchronize()?;
+        let ref_cat = Tensor::cat(&refs.iter().map(|r| r.narrow(0, 0, n)).collect::<Result<Vec<_>>>()?, 1)?;
+        let diff = (dst - ref_cat)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        println!("[DEF-426] PinnedAttBuffer(s=49307,g=4,w=1536) max_abs_diff={:.6}", diff);
         Ok(())
     }
 }

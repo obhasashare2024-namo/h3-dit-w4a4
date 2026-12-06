@@ -1473,10 +1473,24 @@ impl Ltx25VideoVae {
             .forward(&x.reshape((b * t_pad * h_z * w_z, 128))?)?
             .reshape((b, t_pad, h_z, w_z, 2048))?;
 
-        let det_chunk_t: usize = std::env::var("H3_LTX25_VAE_CHUNK_T").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+        let det_chunk_override: Option<usize> = std::env::var("H3_LTX25_VAE_DET_CHUNK_T").ok().and_then(|v| v.parse().ok());
+        let base_chunk_t: usize = std::env::var("H3_LTX25_VAE_CHUNK_T").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
         for si in 0..4 {
-            let (_, tc, hc, wc, _) = x.dims5()?;
-            log::info(&format!("LTX-2.5 VideoVAE stage {} start: t={} h={} w={} free={:.2}GB", si, tc, hc, wc, crate::config::vram_info().map(|(f,_)| f as f64 / 1e9).unwrap_or(0.0)));
+            let stage_t0 = std::time::Instant::now();
+            let (_, tc, hc, wc, cc) = x.dims5()?;
+            let free_vram = crate::config::vram_info().map(|(f, _)| f as u64).unwrap_or(0);
+            let det_chunk_t = if let Some(ov) = det_chunk_override {
+                ov.max(1)
+            } else if si < 3 {
+                // Working-set byte guard (~6 live fp32 tensors) with 1.5 GiB reserve
+                let per_t = (hc * wc * cc * 4) as u64 * 6;
+                let budget = (2u64 << 30).min(free_vram.saturating_sub(1536u64 << 20));
+                let fit = ((budget / per_t.max(1)) as usize).max(base_chunk_t).min(tc);
+                if fit >= tc { tc } else { fit }
+            } else {
+                base_chunk_t
+            };
+            log::info(&format!("LTX-2.5 VideoVAE stage {} start: t={} h={} w={} c={} chunk_t={} free={:.2}GB", si, tc, hc, wc, cc, det_chunk_t, free_vram as f64 / 1e9));
             if self.dev.is_cuda() && tc > det_chunk_t {
                 let mut x_cpu = x.to_device(&Device::Cpu)?;
                 drop(x);
@@ -1531,7 +1545,12 @@ impl Ltx25VideoVae {
                     x = blk.fwd(&x, (&rope.0, &rope.1))?;
                 }
                 x = self.upsamples[si].fwd(&x, true)?;
+                if si == 3 && self.dev.is_cuda() {
+                    x = x.to_device(&Device::Cpu)?;
+                    crate::kernels::trim_pool();
+                }
             }
+            println!("[Ltx25VideoVAE] stage {} done in {:.2}s (chunk_t={}/{})", si, stage_t0.elapsed().as_secs_f64(), det_chunk_t, tc);
         }
         let ctx_len = x.dim(1)?;
         let context = x.narrow(1, 0, ctx_len - pad_n * 8)?.contiguous()?; // [B, T5, H5, W5, 256]

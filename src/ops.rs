@@ -336,7 +336,7 @@ pub fn attention_with_anchor(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool, d
             (fallback_anchor, def107_val.trim().parse::<usize>().unwrap_or(8192))
         };
         #[cfg(feature = "flash-attn")]
-        if q.device().is_cuda() && matches!(q.dtype(), DType::F16 | DType::BF16) && d <= 256 {
+        if crate::kernels::supports_flash_attn(q.device()) && matches!(q.dtype(), DType::F16 | DType::BF16) && d <= 256 {
             let (q, k, v) = (q.contiguous()?, k.contiguous()?, v.contiguous()?);
             return attention_def107(&q, &k, &v, scale, p_global, window);
         }
@@ -345,7 +345,7 @@ pub fn attention_with_anchor(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool, d
 
     #[cfg(feature = "flash-attn")]
     {
-        if q.device().is_cuda() && matches!(q.dtype(), DType::F16 | DType::BF16) && d <= 256 {
+        if crate::kernels::supports_flash_attn(q.device()) && matches!(q.dtype(), DType::F16 | DType::BF16) && d <= 256 {
             let (q, k, v) = (q.contiguous()?, k.contiguous()?, v.contiguous()?);
             if let Ok(w_str) = std::env::var("H3_ATTN_WINDOW") {
                 let allow_unsafe = std::env::var("H3_ALLOW_UNSAFE_WINDOW").map(|v| v == "1").unwrap_or(false);

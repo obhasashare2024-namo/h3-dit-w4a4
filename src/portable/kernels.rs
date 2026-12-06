@@ -208,6 +208,7 @@ pub fn act1d(x: &Tensor, fu: &Tensor, fd: &Tensor, la: &Tensor, lb: &Tensor) -> 
 pub fn can_fuse_rotation(_: usize, _: usize) -> bool {
     false
 }
+pub fn supports_flash_attn(_: &candle_core::Device) -> bool { false }
 pub fn can_fuse_rotation_dev(_: &candle_core::Device, _: usize, _: usize) -> bool {
     false
 }
