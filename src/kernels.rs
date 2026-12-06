@@ -3464,13 +3464,13 @@ extern "C" __global__ void na3d_fwd(
     void* __restrict__ O,
     int out_kind,
     int B, int T, int H, int W, int NH, int D,
-    int kt, int kh, int kw, int causal_mask, float scale
+    int kt, int kh, int kw, int causal_mask, float scale, int T_q, int q_t_off
 ) {
     int lane = threadIdx.x & 31;
 
     // W_pairs = ceil(W/2); a pair at wpair==(W-1)/2 has has_q1==false when W is odd.
     unsigned long long W_pairs      = (unsigned long long)((W + 1) >> 1);
-    unsigned long long total_pairs  = (unsigned long long)B * T * H * W_pairs * NH;
+    unsigned long long total_pairs  = (unsigned long long)B * T_q * H * W_pairs * NH;
     unsigned long long pair_id =
         (((unsigned long long)blockIdx.x * blockDim.x) + threadIdx.x) >> 5;
     if (pair_id >= total_pairs) return;
@@ -3479,7 +3479,8 @@ extern "C" __global__ void na3d_fwd(
     int head  = (int)(rem % (unsigned long long)NH); rem /= (unsigned long long)NH;
     int wpair = (int)(rem % W_pairs);               rem /= W_pairs;
     int hq    = (int)(rem % (unsigned long long)H);  rem /= (unsigned long long)H;
-    int tq    = (int)(rem % (unsigned long long)T);  rem /= (unsigned long long)T;
+    int iq    = (int)(rem % (unsigned long long)T_q); rem /= (unsigned long long)T_q;
+    int tq    = iq + q_t_off;
     int b     = (int)rem;
 
     int wq0 = wpair * 2;
@@ -3502,7 +3503,7 @@ extern "C" __global__ void na3d_fwd(
     int ws_union = (w0s < w1s) ? w0s : w1s;
     int we_union = (w0e > w1e) ? w0e : w1e;
 
-    size_t q0_base = (((((size_t)b * T + tq) * H + hq) * W + wq0) * NH + head) * D;
+    size_t q0_base = (((((size_t)b * T_q + iq) * H + hq) * W + wq0) * NH + head) * D;
     size_t q1_base = has_q1
         ? (((((size_t)b * T + tq) * H + hq) * W + wq1) * NH + head) * D
         : q0_base;
@@ -3630,7 +3631,7 @@ extern "C" __global__ void na3d_fwd_d64_quad2x2(
     void* __restrict__ O,
     int out_kind,
     int B, int T, int H, int W, int NH, int D,
-    int kt, int kh, int kw, int causal_mask, float scale
+    int kt, int kh, int kw, int causal_mask, float scale, int T_q, int q_t_off
 ) {
     int lane = threadIdx.x & 31;
 
@@ -3638,7 +3639,7 @@ extern "C" __global__ void na3d_fwd_d64_quad2x2(
     unsigned long long H_pairs = (unsigned long long)((H + 1) >> 1);
     unsigned long long W_pairs = (unsigned long long)((W + 1) >> 1);
     unsigned long long total_quads =
-        (unsigned long long)B * T * H_pairs * W_pairs * NH;
+        (unsigned long long)B * T_q * H_pairs * W_pairs * NH;
     unsigned long long quad_id =
         (((unsigned long long)blockIdx.x * blockDim.x) + threadIdx.x) >> 5;
     if (quad_id >= total_quads) return;
@@ -3647,7 +3648,8 @@ extern "C" __global__ void na3d_fwd_d64_quad2x2(
     int head  = (int)(rem % (unsigned long long)NH); rem /= (unsigned long long)NH;
     int wpair = (int)(rem % W_pairs);                rem /= W_pairs;
     int hpair = (int)(rem % H_pairs);                rem /= H_pairs;
-    int tq    = (int)(rem % (unsigned long long)T);  rem /= (unsigned long long)T;
+    int iq    = (int)(rem % (unsigned long long)T_q); rem /= (unsigned long long)T_q;
+    int tq    = iq + q_t_off;
     int b     = (int)rem;
 
     int hq0 = hpair * 2;
@@ -3676,7 +3678,7 @@ extern "C" __global__ void na3d_fwd_d64_quad2x2(
     int we_union = (w0e > w1e) ? w0e : w1e;
 
     // Base for (hq0, wq0). Others by stride.
-    size_t base00 = (((((size_t)b * T + tq) * H + hq0) * W + wq0) * NH + head) * D;
+    size_t base00 = (((((size_t)b * T_q + iq) * H + hq0) * W + wq0) * NH + head) * D;
     size_t NH_D   = (size_t)NH * D;
     size_t W_NH_D = (size_t)W * NH_D;
     size_t base01 = base00 + NH_D;
@@ -7038,11 +7040,29 @@ pub fn na3d_fwd(
     causal: (bool, bool, bool),
     scale: f32,
 ) -> Result<Tensor> {
+    na3d_fwd_q_slice(q, k, v, kernel, causal, scale, 0)
+}
+
+/// 3D Neighborhood Attention for Q temporal slice  over full KV .
+pub fn na3d_fwd_q_slice(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    kernel: (usize, usize, usize),
+    causal: (bool, bool, bool),
+    scale: f32,
+    q_t_off: usize,
+) -> Result<Tensor> {
     let qd = q.dims();
-    if qd.len() != 6 || k.dims() != qd || v.dims() != qd {
-        candle_core::bail!("na3d_fwd expects 6D matching [B,T,H,W,NH,D], got q={:?} k={:?} v={:?}", qd, k.dims(), v.dims());
+    let kd = k.dims();
+    if qd.len() != 6 || kd.len() != 6 || v.dims() != kd
+        || qd[0] != kd[0] || qd[2] != kd[2] || qd[3] != kd[3] || qd[4] != kd[4] || qd[5] != kd[5]
+        || q_t_off + qd[1] > kd[1]
+    {
+        candle_core::bail!("na3d_fwd_q_slice shape mismatch: q={:?} k={:?} v={:?} q_t_off={}", qd, kd, v.dims(), q_t_off);
     }
-    let (b, t, h, w, nh, d) = (qd[0], qd[1], qd[2], qd[3], qd[4], qd[5]);
+    let (b, t_q, h, w, nh, d) = (qd[0], qd[1], qd[2], qd[3], qd[4], qd[5]);
+    let t = kd[1];
     if q.device().is_cuda() && d <= 128 {
         let cuda_dev = match q.device() {
             candle_core::Device::Cuda(c) => c,
@@ -7053,8 +7073,8 @@ pub fn na3d_fwd(
         let vc = v.contiguous()?;
         let dt = qc.dtype();
         let kind = kind_of(dt)?;
-        let out = Tensor::zeros((b, t, h, w, nh, d), dt, qc.device())?;
-        let total_q = b * t * h * w * nh;
+        let out = Tensor::zeros((b, t_q, h, w, nh, d), dt, qc.device())?;
+        let total_q = b * t_q * h * w * nh;
         if total_q == 0 { return Ok(out); }
         let use_quad = d <= 64;
         let kname = if use_quad { "na3d_fwd_d64_quad2x2" } else { "na3d_fwd" };
@@ -7063,12 +7083,14 @@ pub fn na3d_fwd(
         let cm = (if causal.0 { 1i32 } else { 0 }) | (if causal.1 { 2 } else { 0 }) | (if causal.2 { 4 } else { 0 });
         let (bi, ti, hi, wi, nhi, di) = (b as i32, t as i32, h as i32, w as i32, nh as i32, d as i32);
         let (kti, khi, kwi) = (kernel.0 as i32, kernel.1 as i32, kernel.2 as i32);
+        let (tqi, qoffi) = (t_q as i32, q_t_off as i32);
         let mut bld = func.builder();
         bld.arg(&qp).arg(&kp_d).arg(&vp).arg(&kind).arg(&op).arg(&kind)
            .arg(&bi).arg(&ti).arg(&hi).arg(&wi).arg(&nhi).arg(&di)
-           .arg(&kti).arg(&khi).arg(&kwi).arg(&cm).arg(&scale);
+           .arg(&kti).arg(&khi).arg(&kwi).arg(&cm).arg(&scale)
+           .arg(&tqi).arg(&qoffi);
         let w_pairs = w.div_ceil(2);
-        let total_warps = if use_quad { b * t * h.div_ceil(2) * w_pairs * nh } else { b * t * h * w_pairs * nh };
+        let total_warps = if use_quad { b * t_q * h.div_ceil(2) * w_pairs * nh } else { b * t_q * h * w_pairs * nh };
         let grid_x = total_warps.div_ceil(8) as u32;
         unsafe {
             bld.launch(LaunchConfig { grid_dim: (grid_x, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
@@ -7094,18 +7116,20 @@ pub fn na3d_fwd(
     let stride_h = w * stride_w;
     let stride_t = h * stride_h;
     let stride_b = t * stride_t;
+    let stride_qb = t_q * stride_t;
     let max_win = kernel.0 * kernel.1 * kernel.2;
     let mut scores = Vec::with_capacity(max_win);
     let mut coords = Vec::with_capacity(max_win);
     for bi in 0..b {
-        for tq in 0..t {
+        for iq in 0..t_q {
+            let tq = iq + q_t_off;
             let (ts, te) = axis_bounds(tq, t, kernel.0, causal.0);
             for hq in 0..h {
                 let (hs, he) = axis_bounds(hq, h, kernel.1, causal.1);
                 for wq in 0..w {
                     let (ws, we) = axis_bounds(wq, w, kernel.2, causal.2);
                     for head in 0..nh {
-                        let qoff = bi * stride_b + tq * stride_t + hq * stride_h + wq * stride_w + head * d;
+                        let qoff = bi * stride_qb + iq * stride_t + hq * stride_h + wq * stride_w + head * d;
                         let qsl = &qv[qoff..qoff + d];
                         scores.clear();
                         coords.clear();

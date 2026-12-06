@@ -506,6 +506,7 @@ pub fn rope_ltx25(x: &Tensor, cos_t: &Tensor, sin_t: &Tensor, split_pe: bool) ->
     out.reshape(dims)?.to_dtype(orig_dt)
 }
 
+pub fn na3d_fwd_q_slice(q: &Tensor, k: &Tensor, v: &Tensor, kernel: (usize, usize, usize), causal: (bool, bool, bool), scale: f32, _q_t_off: usize) -> Result<Tensor> { na3d_fwd(q, k, v, kernel, causal, scale) }
 pub fn na3d_fwd(
     q: &Tensor,
     k: &Tensor,

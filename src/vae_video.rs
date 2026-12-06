@@ -928,6 +928,10 @@ impl NaAttn3d {
     }
 
     fn fwd5d<F: Fn(&Tensor) -> Result<Tensor>>(&self, x: &Tensor, pre_fn: F, rope: (&Tensor, &Tensor), add_residual: bool) -> Result<Tensor> {
+        self.fwd5d_q_slice(x, pre_fn, rope, add_residual, 0, x.dim(1)?)
+    }
+
+    fn fwd5d_q_slice<F: Fn(&Tensor) -> Result<Tensor>>(&self, x: &Tensor, pre_fn: F, rope: (&Tensor, &Tensor), add_residual: bool, q_t_off: usize, q_t_len: usize) -> Result<Tensor> {
         let (b, t, h, w, _) = x.dims5()?;
         let scale = (self.head_dim as f32).sqrt().recip();
         let q_w = (&self.q_norm * (scale as f64))?;
@@ -969,7 +973,7 @@ impl NaAttn3d {
         let kernel_t = self.kernel.0;
         let halo = kernel_t / 2;
         let na_chunk_t: usize = std::env::var("H3_LTX25_VAE_CHUNK_T").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
-        let att = if dev.is_cuda() && t > na_chunk_t + 2 * halo {
+        let att = if q_t_off == 0 && q_t_len == t && dev.is_cuda() && t > na_chunk_t + 2 * halo {
             let q_cpu = q_all.to_device(&Device::Cpu)?;
             let k_cpu = k_all.to_device(&Device::Cpu)?;
             let v_cpu = v_all.to_device(&Device::Cpu)?;
@@ -999,17 +1003,18 @@ impl NaAttn3d {
             }
             Tensor::cat(&att_chunks, 1)?.to_device(dev)?.reshape((b, t, h, w, self.dim))?
         } else {
-            let att = kernels::na3d_fwd(&q_all, &k_all, &v_all, self.kernel, (false, false, false), 1.0)?;
-            drop(q_all);
+            let q_sl = if q_t_off == 0 && q_t_len == t { q_all } else { q_all.narrow(1, q_t_off, q_t_len)?.contiguous()? };
+            let att = kernels::na3d_fwd_q_slice(&q_sl, &k_all, &v_all, self.kernel, (false, false, false), 1.0, q_t_off)?;
+            drop(q_sl);
             drop(k_all);
             drop(v_all);
-            att.reshape((b, t, h, w, self.dim))?
+            att.reshape((b, q_t_len, h, w, self.dim))?
         };
 
         let mut outs = Vec::new();
         let mut t1 = 0usize;
-        while t1 < t {
-            let tc = frame_chunk.min(t - t1);
+        while t1 < q_t_len {
+            let tc = frame_chunk.min(q_t_len - t1);
             let sl = att.narrow(1, t1, tc)?.reshape((b * tc * h * w, self.dim))?;
             let p = self.proj.forward(&sl)?.reshape((b, tc, h, w, self.dim))?;
             outs.push(p);
@@ -1018,7 +1023,8 @@ impl NaAttn3d {
         let y = if outs.len() == 1 { outs.pop().unwrap() } else { Tensor::cat(&outs, 1)? };
         let _ = dev;
         if add_residual {
-            Ok((x + y)?)
+            let x_sl = if q_t_off == 0 && q_t_len == t { x.clone() } else { x.narrow(1, q_t_off, q_t_len)? };
+            Ok((x_sl + y)?)
         } else {
             Ok(y)
         }
@@ -1108,6 +1114,10 @@ impl NaDiffBlock {
     }
 
     fn fwd(&self, x: &Tensor, ctx: &Tensor, modulation: &[Tensor], rope: (&Tensor, &Tensor)) -> Result<Tensor> {
+        self.fwd_valid_slice(x, ctx, modulation, rope, 0, x.dim(1)?)
+    }
+
+    fn fwd_valid_slice(&self, x: &Tensor, ctx: &Tensor, modulation: &[Tensor], rope: (&Tensor, &Tensor), valid_offset: usize, valid_len: usize) -> Result<Tensor> {
         let (b, t, h, w, _) = x.dims5()?;
         let frame_chunk = (65536usize / (h * w).max(1)).max(1).min(t);
         let mut ctx_adds = Vec::new();
@@ -1126,7 +1136,9 @@ impl NaDiffBlock {
         let sc_mlp = (&modulation[3] + &self.scale_shift_table.narrow(0, 3, 1)?.reshape((1, 1, 1, 1, self.dim))?)?;
         let sh_mlp = (&modulation[4] + &self.scale_shift_table.narrow(0, 4, 1)?.reshape((1, 1, 1, 1, self.dim))?)?;
 
-        let h1 = self.attn.fwd5d(
+        let prof = std::env::var("H3_VAE_PROFILE").map(|v| v == "1").unwrap_or(false);
+        let t_attn = std::time::Instant::now();
+        let h1 = self.attn.fwd5d_q_slice(
             &x,
             |s| {
                 let n = ops::rms_norm(s, Some(&self.norm1), 1e-6)?;
@@ -1134,11 +1146,17 @@ impl NaDiffBlock {
             },
             rope,
             true,
+            valid_offset,
+            valid_len,
         )?;
-        self.mlp.fwd5d(&h1, |s| {
+        if prof { let _ = x.device().synchronize(); println!("[VAE_PROF] diff_blk attn: {:.3}s", t_attn.elapsed().as_secs_f64()); }
+        let t_mlp = std::time::Instant::now();
+        let out = self.mlp.fwd5d(&h1, |s| {
             let n = ops::rms_norm(s, Some(&self.norm2), 1e-6)?;
             Ok(n.broadcast_mul(&(&sc_mlp + 1.0)?)?.broadcast_add(&sh_mlp)?)
-        })
+        })?;
+        if prof { let _ = x.device().synchronize(); println!("[VAE_PROF] diff_blk mlp: {:.3}s", t_mlp.elapsed().as_secs_f64()); }
+        Ok(out)
     }
 }
 
@@ -1641,7 +1659,9 @@ impl Ltx25VideoVae {
         let kernel_t = 11usize;
         let halo = kernel_t / 2;
 
+        let s5_t0 = std::time::Instant::now();
         for (li, blk) in self.diff_blocks.iter().enumerate() {
+            let l_t0 = std::time::Instant::now();
             let mut next_chunks: Vec<Tensor> = Vec::with_capacity(t5.div_ceil(chunk_t));
             let mut c_start = 0usize;
             while c_start < t5 {
@@ -1663,15 +1683,15 @@ impl Ltx25VideoVae {
                     let ctx_c = context_cpu.narrow(1, h_start, h_len)?.contiguous()?.to_device(&self.dev)?;
                     let r0 = rope5_cpu.0.narrow(1, h_start * h5 * w5, h_len * h5 * w5)?.contiguous()?.to_device(&self.dev)?;
                     let r1 = rope5_cpu.1.narrow(1, h_start * h5 * w5, h_len * h5 * w5)?.contiguous()?.to_device(&self.dev)?;
-                    let out_c = blk.fwd(&dx_c, &ctx_c, &modulation, (&r0, &r1))?;
-                    out_c.narrow(1, valid_offset, valid_len)?.contiguous()?.to_device(&Device::Cpu)?
+                    let out_c = blk.fwd_valid_slice(&dx_c, &ctx_c, &modulation, (&r0, &r1), valid_offset, valid_len)?;
+                    out_c.contiguous()?.to_device(&Device::Cpu)?
                 };
                 crate::kernels::trim_pool();
                 next_chunks.push(valid_cpu);
                 c_start += chunk_t;
             }
             dx_cpu = Tensor::cat(&next_chunks, 1)?;
-            log::info(&format!("LTX-2.5 VideoVAE Stage5 layer {}/{} done", li + 1, self.diff_blocks.len()));
+            log::info(&format!("LTX-2.5 VideoVAE Stage5 layer {}/{} done in {:.2}s", li + 1, self.diff_blocks.len(), l_t0.elapsed().as_secs_f64()));
         }
         drop(context_cpu);
         drop(rope5_cpu);
