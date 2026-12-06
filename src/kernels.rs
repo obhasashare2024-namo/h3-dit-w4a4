@@ -3466,72 +3466,161 @@ extern "C" __global__ void na3d_fwd(
     int B, int T, int H, int W, int NH, int D,
     int kt, int kh, int kw, int causal_mask, float scale
 ) {
-    unsigned long long total_q = (unsigned long long)B * T * H * W * NH;
-    unsigned long long warp_id = ((unsigned long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    if (warp_id >= total_q) return;
     int lane = threadIdx.x & 31;
 
-    unsigned long long rem = warp_id;
-    int head = (int)(rem % (unsigned long long)NH); rem /= (unsigned long long)NH;
-    int wq   = (int)(rem % (unsigned long long)W);  rem /= (unsigned long long)W;
-    int hq   = (int)(rem % (unsigned long long)H);  rem /= (unsigned long long)H;
-    int tq   = (int)(rem % (unsigned long long)T);  rem /= (unsigned long long)T;
-    int b    = (int)rem;
+    // W_pairs = ceil(W/2); a pair at wpair==(W-1)/2 has has_q1==false when W is odd.
+    unsigned long long W_pairs      = (unsigned long long)((W + 1) >> 1);
+    unsigned long long total_pairs  = (unsigned long long)B * T * H * W_pairs * NH;
+    unsigned long long pair_id =
+        (((unsigned long long)blockIdx.x * blockDim.x) + threadIdx.x) >> 5;
+    if (pair_id >= total_pairs) return;
 
-    int ts, te, hs, he, ws, we;
-    na3d_axis_bounds(tq, T, kt, (causal_mask >> 0) & 1, ts, te);
-    na3d_axis_bounds(hq, H, kh, (causal_mask >> 1) & 1, hs, he);
-    na3d_axis_bounds(wq, W, kw, (causal_mask >> 2) & 1, ws, we);
+    unsigned long long rem = pair_id;
+    int head  = (int)(rem % (unsigned long long)NH); rem /= (unsigned long long)NH;
+    int wpair = (int)(rem % W_pairs);               rem /= W_pairs;
+    int hq    = (int)(rem % (unsigned long long)H);  rem /= (unsigned long long)H;
+    int tq    = (int)(rem % (unsigned long long)T);  rem /= (unsigned long long)T;
+    int b     = (int)rem;
 
-    size_t q_base = (size_t)warp_id * (size_t)D;
-    float qr[4] = {0.f, 0.f, 0.f, 0.f};
-    float oa[4] = {0.f, 0.f, 0.f, 0.f};
-    int n_slices = (D + 31) >> 5;
-    if (n_slices > 4) n_slices = 4;
-    for (int s = 0; s < n_slices; ++s) {
-        int d = lane + (s << 5);
-        if (d < D) qr[s] = ldf(Q, in_kind, q_base + (size_t)d);
+    int wq0 = wpair * 2;
+    int wq1 = wq0 + 1;
+    bool has_q1 = (wq1 < W);
+
+    int cmask_t = (causal_mask >> 0) & 1;
+    int cmask_h = (causal_mask >> 1) & 1;
+    int cmask_w = (causal_mask >> 2) & 1;
+
+    int ts, te, hs, he, w0s, w0e, w1s, w1e;
+    na3d_axis_bounds(tq,  T, kt, cmask_t, ts,  te);
+    na3d_axis_bounds(hq,  H, kh, cmask_h, hs,  he);
+    na3d_axis_bounds(wq0, W, kw, cmask_w, w0s, w0e);
+    if (has_q1) {
+        na3d_axis_bounds(wq1, W, kw, cmask_w, w1s, w1e);
+    } else {
+        w1s = w0s; w1e = w0e;
+    }
+    int ws_union = (w0s < w1s) ? w0s : w1s;
+    int we_union = (w0e > w1e) ? w0e : w1e;
+
+    size_t q0_base = (((((size_t)b * T + tq) * H + hq) * W + wq0) * NH + head) * D;
+    size_t q1_base = has_q1
+        ? (((((size_t)b * T + tq) * H + hq) * W + wq1) * NH + head) * D
+        : q0_base;
+
+    int d0 = lane;
+    int d1 = lane + 32;
+    int d2 = lane + 64;
+    int d3 = lane + 96;
+
+    float q00 = 0.f, q01 = 0.f, q02 = 0.f, q03 = 0.f;
+    float q10 = 0.f, q11 = 0.f, q12 = 0.f, q13 = 0.f;
+
+    if (d0 < D) {
+        q00 = ldf(Q, in_kind, q0_base + (size_t)d0);
+        if (has_q1) q10 = ldf(Q, in_kind, q1_base + (size_t)d0);
+    }
+    if (d1 < D) {
+        q01 = ldf(Q, in_kind, q0_base + (size_t)d1);
+        if (has_q1) q11 = ldf(Q, in_kind, q1_base + (size_t)d1);
+    }
+    if (d2 < D) {
+        q02 = ldf(Q, in_kind, q0_base + (size_t)d2);
+        if (has_q1) q12 = ldf(Q, in_kind, q1_base + (size_t)d2);
+    }
+    if (d3 < D) {
+        q03 = ldf(Q, in_kind, q0_base + (size_t)d3);
+        if (has_q1) q13 = ldf(Q, in_kind, q1_base + (size_t)d3);
     }
 
     const float NEG_INF = __int_as_float((int)0xff800000);
-    float m_run = NEG_INF;
-    float l_run = 0.0f;
+    float m0 = NEG_INF, m1 = NEG_INF;
+    float l0 = 0.0f,    l1 = 0.0f;
+
+    float o00 = 0.f, o01 = 0.f, o02 = 0.f, o03 = 0.f;
+    float o10 = 0.f, o11 = 0.f, o12 = 0.f, o13 = 0.f;
 
     for (int it = ts; it < te; ++it) {
         for (int ih = hs; ih < he; ++ih) {
-            for (int iw = ws; iw < we; ++iw) {
-                size_t kv_base = (((((size_t)b * (size_t)T + (size_t)it) * (size_t)H + (size_t)ih) * (size_t)W + (size_t)iw) * (size_t)NH + (size_t)head) * (size_t)D;
-                float dot = 0.0f;
-                for (int s = 0; s < n_slices; ++s) {
-                    int d = lane + (s << 5);
-                    if (d < D) dot += qr[s] * ldf(K, in_kind, kv_base + (size_t)d);
+            for (int iw = ws_union; iw < we_union; ++iw) {
+                bool in_q0 = (iw >= w0s) & (iw < w0e);
+                bool in_q1 = has_q1 & (iw >= w1s) & (iw < w1e);
+                if (!(in_q0 | in_q1)) continue;
+
+                size_t kv_base =
+                    (((((size_t)b * T + it) * H + ih) * W + iw) * NH + head) * D;
+
+                float k0 = 0.f, k1 = 0.f, k2 = 0.f, k3 = 0.f;
+                if (d0 < D) k0 = ldf(K, in_kind, kv_base + (size_t)d0);
+                if (d1 < D) k1 = ldf(K, in_kind, kv_base + (size_t)d1);
+                if (d2 < D) k2 = ldf(K, in_kind, kv_base + (size_t)d2);
+                if (d3 < D) k3 = ldf(K, in_kind, kv_base + (size_t)d3);
+
+                float p0 = 0.f, a0 = 0.f, p1 = 0.f, a1 = 0.f;
+
+                if (in_q0) {
+                    float dot = q00 * k0 + q01 * k1 + q02 * k2 + q03 * k3;
+                    #pragma unroll
+                    for (int off = 16; off >= 1; off >>= 1)
+                        dot += __shfl_xor_sync(0xffffffffu, dot, off);
+                    float score = dot * scale;
+                    float mn = (m0 == NEG_INF || score > m0) ? score : m0;
+                    a0 = (m0 == NEG_INF) ? 0.0f : expf(m0 - mn);
+                    p0 = expf(score - mn);
+                    l0 = l0 * a0 + p0;
+                    m0 = mn;
                 }
-                #pragma unroll
-                for (int off = 16; off >= 1; off >>= 1)
-                    dot += __shfl_xor_sync(0xffffffff, dot, off);
-                float score = dot * scale;
-                float m_new = (m_run == NEG_INF || score > m_run) ? score : m_run;
-                float alpha = (m_run == NEG_INF) ? 0.0f : expf(m_run - m_new);
-                float p = expf(score - m_new);
-                l_run = l_run * alpha + p;
-                m_run = m_new;
-                for (int s = 0; s < n_slices; ++s) {
-                    int d = lane + (s << 5);
-                    if (d < D) {
-                        float vv = ldf(V, in_kind, kv_base + (size_t)d);
-                        oa[s] = oa[s] * alpha + p * vv;
-                    }
+                if (in_q1) {
+                    float dot = q10 * k0 + q11 * k1 + q12 * k2 + q13 * k3;
+                    #pragma unroll
+                    for (int off = 16; off >= 1; off >>= 1)
+                        dot += __shfl_xor_sync(0xffffffffu, dot, off);
+                    float score = dot * scale;
+                    float mn = (m1 == NEG_INF || score > m1) ? score : m1;
+                    a1 = (m1 == NEG_INF) ? 0.0f : expf(m1 - mn);
+                    p1 = expf(score - mn);
+                    l1 = l1 * a1 + p1;
+                    m1 = mn;
+                }
+
+                if (d0 < D) {
+                    float vv = ldf(V, in_kind, kv_base + (size_t)d0);
+                    if (in_q0) o00 = o00 * a0 + p0 * vv;
+                    if (in_q1) o10 = o10 * a1 + p1 * vv;
+                }
+                if (d1 < D) {
+                    float vv = ldf(V, in_kind, kv_base + (size_t)d1);
+                    if (in_q0) o01 = o01 * a0 + p0 * vv;
+                    if (in_q1) o11 = o11 * a1 + p1 * vv;
+                }
+                if (d2 < D) {
+                    float vv = ldf(V, in_kind, kv_base + (size_t)d2);
+                    if (in_q0) o02 = o02 * a0 + p0 * vv;
+                    if (in_q1) o12 = o12 * a1 + p1 * vv;
+                }
+                if (d3 < D) {
+                    float vv = ldf(V, in_kind, kv_base + (size_t)d3);
+                    if (in_q0) o03 = o03 * a0 + p0 * vv;
+                    if (in_q1) o13 = o13 * a1 + p1 * vv;
                 }
             }
         }
     }
 
-    float inv_l = (l_run > 1e-38f) ? (1.0f / l_run) : 0.0f;
-    for (int s = 0; s < n_slices; ++s) {
-        int d = lane + (s << 5);
-        if (d < D) stf(O, out_kind, q_base + (size_t)d, oa[s] * inv_l);
+    float inv_l0 = (l0 > 1e-38f) ? (1.0f / l0) : 0.0f;
+    if (d0 < D) stf(O, out_kind, q0_base + (size_t)d0, o00 * inv_l0);
+    if (d1 < D) stf(O, out_kind, q0_base + (size_t)d1, o01 * inv_l0);
+    if (d2 < D) stf(O, out_kind, q0_base + (size_t)d2, o02 * inv_l0);
+    if (d3 < D) stf(O, out_kind, q0_base + (size_t)d3, o03 * inv_l0);
+
+    if (has_q1) {
+        float inv_l1 = (l1 > 1e-38f) ? (1.0f / l1) : 0.0f;
+        if (d0 < D) stf(O, out_kind, q1_base + (size_t)d0, o10 * inv_l1);
+        if (d1 < D) stf(O, out_kind, q1_base + (size_t)d1, o11 * inv_l1);
+        if (d2 < D) stf(O, out_kind, q1_base + (size_t)d2, o12 * inv_l1);
+        if (d3 < D) stf(O, out_kind, q1_base + (size_t)d3, o13 * inv_l1);
     }
 }
+
 
 extern "C" __global__ void snake_beta(
     const void* __restrict__ x, int xkind,
@@ -6765,7 +6854,9 @@ pub fn na3d_fwd(
         bld.arg(&qp).arg(&kp_d).arg(&vp).arg(&kind).arg(&op).arg(&kind)
            .arg(&bi).arg(&ti).arg(&hi).arg(&wi).arg(&nhi).arg(&di)
            .arg(&kti).arg(&khi).arg(&kwi).arg(&cm).arg(&scale);
-        let grid_x = total_q.div_ceil(8) as u32;
+        let w_pairs = w.div_ceil(2);
+        let total_pairs = b * t * h * w_pairs * nh;
+        let grid_x = total_pairs.div_ceil(8) as u32;
         unsafe {
             bld.launch(LaunchConfig { grid_dim: (grid_x, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
         }.w()?;

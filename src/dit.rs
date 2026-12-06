@@ -1064,7 +1064,7 @@ impl Dit {
         {
             if prefer_flash && q.device().is_cuda() && matches!(q.dtype(), DType::F16 | DType::BF16) && d <= 256 {
                 let v = qkv.narrow(1, 2 * inner, inner)?.contiguous()?.reshape((s, h, d))?;
-                let o = ops::attention_with_anchor(&q.unsqueeze(0)?, &k.unsqueeze(0)?, &v.unsqueeze(0)?, false, anchor_len)?;
+                let o = ops::attention(&q.unsqueeze(0)?, &k.unsqueeze(0)?, &v.unsqueeze(0)?, false)?;
                 return Ok(o.reshape((s, inner))?);
             }
         }
