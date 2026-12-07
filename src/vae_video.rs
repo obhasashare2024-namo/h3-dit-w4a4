@@ -1496,7 +1496,7 @@ impl Ltx25VideoVae {
         }
         let mut diff_blocks = Vec::with_capacity(8);
         for bi in 0..8 {
-            diff_blocks.push(NaDiffBlock::load(f, &format!("decoder.diff_blocks.{bi}"), 256, (11, 11, 11), place, dev)?);
+            diff_blocks.push(NaDiffBlock::load(f, &format!("decoder.diff_blocks.{bi}"), 256, (11, 11, 11), Placement::Gpu, dev)?);
         }
         let load_enc = std::env::var("H3_LTX25_LOAD_ENC").map(|v| v == "1").unwrap_or(false);
         let encoder = if load_enc && f.has("encoder.conv_in.conv.weight") {

@@ -3121,7 +3121,7 @@ gemm_q4_k_dp4a_bn128(
                 #pragma unroll
                 for (int r = 0; r < 4; ++r)
                     #pragma unroll
-                    for (int c = 0; c < 8; ++c) dot[r][c] = 0;
+                    for (int c = 0; c < 8; ++c) dot[r][c] = 0x4B400000;
 
                 #pragma unroll
                 for (int kk = 0; kk < 8; ++kk) {
@@ -3142,8 +3142,10 @@ gemm_q4_k_dp4a_bn128(
                     float xd = sm_Xd[buf][ty + r * 16];
                     float xs = sm_Xs[buf][ty + r * 16];
                     #pragma unroll
-                    for (int c = 0; c < 8; ++c)
-                        acc[r][c] += xd * sm_Wd[buf][tx + c * 16] * (float)dot[r][c] - sm_Wm[buf][tx + c * 16] * xs;
+                    for (int c = 0; c < 8; ++c) {
+                        float df = __fsub_rn(__int_as_float(dot[r][c]), 12582912.0f);
+                        acc[r][c] = fmaf(xd * sm_Wd[buf][tx + c * 16], df, fmaf(-sm_Wm[buf][tx + c * 16], xs, acc[r][c]));
+                    }
                 }
             }
         }
@@ -3371,7 +3373,7 @@ gemm_q6_k_dp4a_bn128(
                     #pragma unroll
                     for (int r = 0; r < 4; ++r)
                         #pragma unroll
-                        for (int c = 0; c < 8; ++c) dot[r][c] = 0;
+                        for (int c = 0; c < 8; ++c) dot[r][c] = 0x4B400000;
                     #pragma unroll
                     for (int kk = 0; kk < 4; ++kk) {
                         int xv[4], wv[8];
@@ -3389,8 +3391,10 @@ gemm_q6_k_dp4a_bn128(
                     for (int r = 0; r < 4; ++r) {
                         float xd = sm_Xd[ty + r * 16];
                         #pragma unroll
-                        for (int c = 0; c < 8; ++c)
-                            acc[r][c] += xd * sm_Wd[is][tx + c * 16] * (float)dot[r][c];
+                        for (int c = 0; c < 8; ++c) {
+                            float df = __fsub_rn(__int_as_float(dot[r][c]), 12582912.0f);
+                            acc[r][c] = fmaf(xd * sm_Wd[is][tx + c * 16], df, acc[r][c]);
+                        }
                     }
                 }
                 __syncthreads();
@@ -7794,4 +7798,5 @@ mod quant_telemetry_tests {
         println!("[DEF-426] PinnedAttBuffer(s=49307,g=4,w=1536) max_abs_diff={:.6}", diff);
         Ok(())
     }
+
 }
