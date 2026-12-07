@@ -1199,11 +1199,19 @@ impl NaDiffBlock {
         let mut k_chunks = Vec::with_capacity(t5);
         let mut v_chunks = Vec::with_capacity(t5);
 
-        // Pass A: exact t5=73 frames, zero halo redundancy
-        for t0 in 0..t5 {
-            let xc = to_device_exact(&dx_cpu.narrow(1, t0, 1)?, dev)?;
-            let cc = to_device_exact(&ctx_cpu.narrow(1, t0, 1)?, dev)?;
-            let cp = self.context_proj.forward(&cc.reshape((b * h5 * w5, c5))?)?.reshape((b, 1, h5, w5, c5))?;
+        // Pass A: exact t5=73 frames, batched by pass_a_chunk (default 4 -> ~535MB) for 4x fewer launches
+        let pa_t0 = std::time::Instant::now();
+        let pa_chunk: usize = std::env::var("H3_LTX25_PASS_A_CHUNK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4)
+            .max(1);
+        let mut t0 = 0usize;
+        while t0 < t5 {
+            let tc = pa_chunk.min(t5 - t0);
+            let xc = to_device_exact(&dx_cpu.narrow(1, t0, tc)?, dev)?;
+            let cc = to_device_exact(&ctx_cpu.narrow(1, t0, tc)?, dev)?;
+            let cp = self.context_proj.forward(&cc.reshape((b * tc * h5 * w5, c5))?)?.reshape((b, tc, h5, w5, c5))?;
             drop(cc);
             let x_sum = (&xc + &cp)?;
             drop(xc);
@@ -1215,8 +1223,8 @@ impl NaDiffBlock {
             let sl = n.broadcast_mul(&(&sc_msa + 1.0)?)?.broadcast_add(&sh_msa)?;
             drop(n);
 
-            let qkv = self.attn.qkv.forward(&sl.reshape((b * h5 * w5, c5))?)?
-                .reshape((b, h5 * w5, 3, self.attn.heads, self.attn.head_dim))?;
+            let qkv = self.attn.qkv.forward(&sl.reshape((b * tc * h5 * w5, c5))?)?
+                .reshape((b, tc * h5 * w5, 3, self.attn.heads, self.attn.head_dim))?;
             drop(sl);
             let qc = ops::rms_norm(&qkv.narrow(2, 0, 1)?.squeeze(2)?, Some(&q_w), 1e-6)?;
             let kc = ops::rms_norm(&qkv.narrow(2, 1, 1)?.squeeze(2)?, Some(&self.attn.k_norm), 1e-6)?;
@@ -1224,7 +1232,7 @@ impl NaDiffBlock {
             drop(qkv);
 
             let s_off = t0 * h5 * w5;
-            let s_len = h5 * w5;
+            let s_len = tc * h5 * w5;
             let cos_sl = to_device_exact(&rope_cpu.0.narrow(1, s_off, s_len)?, dev)?;
             let sin_sl = to_device_exact(&rope_cpu.1.narrow(1, s_off, s_len)?, dev)?;
             let qc = kernels::rope_ltx25(&qc, &cos_sl, &sin_sl, false)?;
@@ -1232,11 +1240,14 @@ impl NaDiffBlock {
             drop(cos_sl);
             drop(sin_sl);
 
-            q_chunks.push(qc.reshape((b, 1, h5, w5, self.attn.heads, self.attn.head_dim))?.to_dtype(DType::F16)?.to_device(&Device::Cpu)?);
-            k_chunks.push(kc.reshape((b, 1, h5, w5, self.attn.heads, self.attn.head_dim))?.to_dtype(DType::F16)?.to_device(&Device::Cpu)?);
-            v_chunks.push(vc.reshape((b, 1, h5, w5, self.attn.heads, self.attn.head_dim))?.to_dtype(DType::F16)?.to_device(&Device::Cpu)?);
+            q_chunks.push(qc.reshape((b, tc, h5, w5, self.attn.heads, self.attn.head_dim))?.to_dtype(DType::F16)?.to_device(&Device::Cpu)?);
+            k_chunks.push(kc.reshape((b, tc, h5, w5, self.attn.heads, self.attn.head_dim))?.to_dtype(DType::F16)?.to_device(&Device::Cpu)?);
+            v_chunks.push(vc.reshape((b, tc, h5, w5, self.attn.heads, self.attn.head_dim))?.to_dtype(DType::F16)?.to_device(&Device::Cpu)?);
+            t0 += tc;
         }
         crate::kernels::trim_pool();
+        let pa_secs = pa_t0.elapsed().as_secs_f64();
+        let pb_t0 = std::time::Instant::now();
 
         let x_plus_ctx_cpu = Tensor::cat(&x_plus_ctx_chunks, 1)?;
         drop(x_plus_ctx_chunks);
@@ -1301,6 +1312,7 @@ impl NaDiffBlock {
             next_chunks.push(out_cpu);
             c_start += chunk_t;
         }
+        log::info(&format!("  [Stage5 two-pass] PassA={:.2}s PassB={:.2}s (pa_chunk={})", pa_secs, pb_t0.elapsed().as_secs_f64(), pa_chunk));
         Ok(Tensor::cat(&next_chunks, 1)?)
     }
 
@@ -1698,8 +1710,10 @@ impl Ltx25VideoVae {
                 let budget = (2u64 << 30).min(free_vram.saturating_sub(1536u64 << 20));
                 let fit = ((budget / per_t.max(1)) as usize).max(base_chunk_t).min(tc);
                 if fit >= tc { tc } else { fit }
+            } else if free_vram >= (4u64 << 30) {
+                base_chunk_t.min(2)
             } else {
-                base_chunk_t
+                1
             };
             log::info(&format!("LTX-2.5 VideoVAE stage {} start: t={} h={} w={} c={} chunk_t={} free={:.2}GB", si, tc, hc, wc, cc, det_chunk_t, free_vram as f64 / 1e9));
             if self.dev.is_cuda() && tc > det_chunk_t {

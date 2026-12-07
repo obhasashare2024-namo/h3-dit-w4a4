@@ -3694,8 +3694,8 @@ extern "C" __global__ void na3d_fwd_d64_quad2x2(
     bool has_q2 = has_h1;
     bool has_q3 = has_h1 && has_w1;
 
-    int d0 = lane;
-    int d1 = lane + 32;
+    int d0 = (D == 64) ? (lane * 2) : lane;
+    int d1 = (D == 64) ? (lane * 2 + 1) : (lane + 32);
 
     // ---- Query loads (2 floats per query per lane) --------------------------
     float q0a = 0.f, q0b = 0.f;
@@ -3746,12 +3746,25 @@ extern "C" __global__ void na3d_fwd_d64_quad2x2(
                 size_t kv_base =
                     (((((size_t)b * T + it) * H + ih) * W + iw) * NH + head) * D;
 
-                // K and V issued back-to-back: latencies overlap.
+                // K and V issued back-to-back: vectorized 32-bit F16 / 64-bit F32 coalesced loads for D==64.
                 float k0 = 0.f, k1 = 0.f, vv0 = 0.f, vv1 = 0.f;
-                if (d0 < D) k0  = ldf(K, in_kind, kv_base + (size_t)d0);
-                if (d1 < D) k1  = ldf(K, in_kind, kv_base + (size_t)d1);
-                if (d0 < D) vv0 = ldf(V, in_kind, kv_base + (size_t)d0);
-                if (d1 < D) vv1 = ldf(V, in_kind, kv_base + (size_t)d1);
+                if (D == 64 && in_kind == 1) {
+                    u32 kp = ((const u32*)K)[(kv_base >> 1) + lane];
+                    u32 vp = ((const u32*)V)[(kv_base >> 1) + lane];
+                    k0  = h2f((u16)(kp & 0xFFFFu));
+                    k1  = h2f((u16)(kp >> 16));
+                    vv0 = h2f((u16)(vp & 0xFFFFu));
+                    vv1 = h2f((u16)(vp >> 16));
+                } else if (D == 64 && in_kind == 0) {
+                    float2 kf2 = ((const float2*)K)[(kv_base >> 1) + lane];
+                    float2 vf2 = ((const float2*)V)[(kv_base >> 1) + lane];
+                    k0 = kf2.x; k1 = kf2.y; vv0 = vf2.x; vv1 = vf2.y;
+                } else {
+                    if (d0 < D) k0  = ldf(K, in_kind, kv_base + (size_t)d0);
+                    if (d1 < D) k1  = ldf(K, in_kind, kv_base + (size_t)d1);
+                    if (d0 < D) vv0 = ldf(V, in_kind, kv_base + (size_t)d0);
+                    if (d1 < D) vv1 = ldf(V, in_kind, kv_base + (size_t)d1);
+                }
 
                 if (in_q0) {
                     float dot = q0a * k0 + q0b * k1;
