@@ -271,6 +271,28 @@ impl AdaLayerNormSingle {
     }
 }
 
+
+fn ltx25_profile_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("H3_LTX25_PROFILE").map(|v| v == "1").unwrap_or(false))
+}
+
+#[derive(Default)]
+struct Ltx25StepProf {
+    attn1_qkv_ms: f64,
+    attn1_rope_ms: f64,
+    attn1_sdpa_ms: f64,
+    attn1_out_ms: f64,
+    attn2_ms: f64,
+    attn2_sdpa_ms: f64,
+    audio_ms: f64,
+    av_ca_ms: f64,
+    a2v_sdpa_ms: f64,
+    v2a_sdpa_ms: f64,
+    ff_v_ms: f64,
+    ff_a_ms: f64,
+}
+
 struct LtxCrossAttention {
     to_q: QLinear,
     to_k: QLinear,
@@ -323,14 +345,32 @@ impl LtxCrossAttention {
         k_pe: Option<(&Tensor, &Tensor)>,
         chunk: usize,
     ) -> Result<Tensor> {
+        self.forward_prof(x, context, q_pe, k_pe, chunk, None)
+    }
+
+    fn forward_prof(
+        &self,
+        x: &Tensor,
+        context: Option<&Tensor>,
+        q_pe: Option<(&Tensor, &Tensor)>,
+        k_pe: Option<(&Tensor, &Tensor)>,
+        chunk: usize,
+        mut prof: Option<&mut Ltx25StepProf>,
+    ) -> Result<Tensor> {
         let (b, sq, _) = x.dims3()?;
         let kv_in = context.unwrap_or(x);
         let sk = kv_in.dim(1)?;
 
+        let t_qkv = if prof.is_some() { let _ = x.device().synchronize(); Some(std::time::Instant::now()) } else { None };
         let q = self.to_q.forward_chunked(x, chunk)?;
         let k = self.to_k.forward_chunked(kv_in, chunk)?;
         let v = self.to_v.forward_chunked(kv_in, chunk)?;
+        if let (Some(p), Some(t)) = (prof.as_deref_mut(), t_qkv) {
+            let _ = x.device().synchronize();
+            p.attn1_qkv_ms += t.elapsed().as_secs_f64() * 1e3;
+        }
 
+        let t_rope = if prof.is_some() { Some(std::time::Instant::now()) } else { None };
         let q = ops::rms_norm(&q, Some(&self.q_norm), self.qk_norm_eps)?;
         let k = ops::rms_norm(&k, Some(&self.k_norm), self.qk_norm_eps)?;
 
@@ -344,15 +384,31 @@ impl LtxCrossAttention {
         if let Some((cos_k, sin_k)) = k_pe {
             k = kernels::rope_ltx25(&k, cos_k, sin_k, true)?;
         }
+        if let (Some(p), Some(t)) = (prof.as_deref_mut(), t_rope) {
+            let _ = x.device().synchronize();
+            p.attn1_rope_ms += t.elapsed().as_secs_f64() * 1e3;
+        }
 
+        let t_sdpa = if prof.is_some() { Some(std::time::Instant::now()) } else { None };
         let mut out = ops::attention(&q, &k, &v, false)?; // [B, Sq, H, D]
+        if let (Some(p), Some(t)) = (prof.as_deref_mut(), t_sdpa) {
+            let _ = x.device().synchronize();
+            p.attn1_sdpa_ms += t.elapsed().as_secs_f64() * 1e3;
+        }
+
+        let t_out = if prof.is_some() { Some(std::time::Instant::now()) } else { None };
         if let Some(gate_proj) = &self.to_gate_logits {
             let gates = (sigmoid_t(&gate_proj.forward_chunked(x, chunk)?)? * 2.0)?;
             let gates = gates.reshape((b, sq, self.heads, 1))?;
             out = out.broadcast_mul(&gates)?;
         }
         let out = out.reshape((b, sq, self.heads * self.dim_head))?;
-        self.to_out.forward_chunked(&out, chunk)
+        let res = self.to_out.forward_chunked(&out, chunk)?;
+        if let (Some(p), Some(t)) = (prof.as_deref_mut(), t_out) {
+            let _ = x.device().synchronize();
+            p.attn1_out_ms += t.elapsed().as_secs_f64() * 1e3;
+        }
+        Ok(res)
     }
 }
 
@@ -606,6 +662,7 @@ fn apply_text_cross_attention(
     prompt_timestep: &Tensor,
     eps: f32,
     chunk: usize,
+    prof_sdpa: Option<&mut f64>,
 ) -> Result<Tensor> {
     let q_ada = get_ada_slice(scale_shift_table, timestep, 6, 3)?;
     let (q_shift, q_scale, q_gate) = (&q_ada[0], &q_ada[1], &q_ada[2]);
@@ -614,7 +671,11 @@ fn apply_text_cross_attention(
 
     let attn_in = rms_adaln(x, q_scale, q_shift, eps)?;
     let enc = context.broadcast_mul(&(kv_scale + 1.0)?)?.broadcast_add(kv_shift)?;
-    let att = attn.forward(&attn_in, Some(&enc), None, None, chunk)?;
+    let mut sub = if prof_sdpa.is_some() { Some(Ltx25StepProf::default()) } else { None };
+    let att = attn.forward_prof(&attn_in, Some(&enc), None, None, chunk, sub.as_mut())?;
+    if let (Some(dst), Some(s)) = (prof_sdpa, sub) {
+        *dst += s.attn1_sdpa_ms;
+    }
 
     let (b, tok, d) = att.dims3()?;
     let n_ts = q_gate.dim(1)?;
@@ -650,18 +711,20 @@ impl AvBlock {
         av_ca_v2a_gate_ts: &Tensor,
         norm_eps: f32,
         chunk: usize,
+        mut prof: Option<&mut Ltx25StepProf>,
     ) -> Result<(Tensor, Tensor)> {
         let run_ax = ax.dim(1)? > 0;
 
         // 1. Video self-attn & text cross-attn
         let v_msa = get_ada_slice(&self.scale_shift_table, v_timestep, 0, 3)?;
         let norm_vx = rms_adaln(&vx, &v_msa[1], &v_msa[0], norm_eps)?;
-        let v_a1 = self.attn1.forward(&norm_vx, None, Some(v_pe), Some(v_pe), chunk)?;
+        let v_a1 = self.attn1.forward_prof(&norm_vx, None, Some(v_pe), Some(v_pe), chunk, prof.as_deref_mut())?;
         drop(norm_vx);
         let mut vx = gate_add(&vx, &v_a1, &v_msa[2])?;
         drop(v_a1);
         drop(v_msa);
 
+        let t_a2 = if prof.is_some() { let _ = vx.device().synchronize(); Some(std::time::Instant::now()) } else { None };
         let v_a2 = apply_text_cross_attention(
             &vx,
             v_context,
@@ -672,10 +735,16 @@ impl AvBlock {
             v_prompt_ts,
             norm_eps,
             chunk,
+            prof.as_deref_mut().map(|p| &mut p.attn2_sdpa_ms),
         )?;
+        if let (Some(p), Some(t)) = (prof.as_deref_mut(), t_a2) {
+            let _ = vx.device().synchronize();
+            p.attn2_ms += t.elapsed().as_secs_f64() * 1e3;
+        }
         vx = (vx + v_a2)?;
 
         // 2. Audio self-attn & text cross-attn
+        let t_aud = if prof.is_some() { let _ = vx.device().synchronize(); Some(std::time::Instant::now()) } else { None };
         let mut ax = if run_ax {
             let a_msa = get_ada_slice(&self.audio_scale_shift_table, a_timestep, 0, 3)?;
             let norm_ax = rms_adaln(&ax, &a_msa[1], &a_msa[0], norm_eps)?;
@@ -694,13 +763,20 @@ impl AvBlock {
                 a_prompt_ts,
                 norm_eps,
                 chunk,
+                None,
             )?;
             (ax + a_a2)?
         } else {
             ax
         };
 
+        if let (Some(p), Some(t)) = (prof.as_deref_mut(), t_aud) {
+            let _ = vx.device().synchronize();
+            p.audio_ms += t.elapsed().as_secs_f64() * 1e3;
+        }
+
         // 3. Audio <-> Video cross-attention
+        let t_ca = if prof.is_some() { let _ = vx.device().synchronize(); Some(std::time::Instant::now()) } else { None };
         if run_ax {
             let ax_norm3 = ops::rms_norm(&ax, None, norm_eps)?;
             let a_ss_table = self.scale_shift_table_a2v_ca_audio.narrow(0, 0, 4)?;
@@ -713,13 +789,18 @@ impl AvBlock {
             let a2v_v = get_ada_slice(&v_ss_table, av_ca_v_ss_ts, 0, 2)?;
             let vx_scaled = rms_adaln(&vx, &a2v_v[0], &a2v_v[1], norm_eps)?;
             let ax_scaled = modulate_norm(&ax_norm3, &a2v_a[0], &a2v_a[1])?;
-            let a2v_out = self.audio_to_video_attn.forward(
+            let mut sub_a2v = if prof.is_some() { Some(Ltx25StepProf::default()) } else { None };
+            let a2v_out = self.audio_to_video_attn.forward_prof(
                 &vx_scaled,
                 Some(&ax_scaled),
                 Some(v_cross_pe),
                 Some(a_cross_pe),
                 chunk,
+                sub_a2v.as_mut(),
             )?;
+            if let (Some(p), Some(s)) = (prof.as_deref_mut(), sub_a2v) {
+                p.a2v_sdpa_ms += s.attn1_sdpa_ms;
+            }
             drop(vx_scaled);
             drop(ax_scaled);
             let g_a2v = get_ada_slice(&v_gate_table, av_ca_a2v_gate_ts, 0, 1)?;
@@ -730,33 +811,55 @@ impl AvBlock {
             let v2a_v = get_ada_slice(&v_ss_table, av_ca_v_ss_ts, 2, 2)?;
             let ax_scaled = modulate_norm(&ax_norm3, &v2a_a[0], &v2a_a[1])?;
             let vx_scaled = rms_adaln(&vx, &v2a_v[0], &v2a_v[1], norm_eps)?;
-            let v2a_out = self.video_to_audio_attn.forward(
+            let mut sub_v2a = if prof.is_some() { Some(Ltx25StepProf::default()) } else { None };
+            let v2a_out = self.video_to_audio_attn.forward_prof(
                 &ax_scaled,
                 Some(&vx_scaled),
                 Some(a_cross_pe),
                 Some(v_cross_pe),
                 chunk,
+                sub_v2a.as_mut(),
             )?;
+            if let (Some(p), Some(s)) = (prof.as_deref_mut(), sub_v2a) {
+                p.v2a_sdpa_ms += s.attn1_sdpa_ms;
+            }
             drop(ax_scaled);
             drop(vx_scaled);
             let g_v2a = get_ada_slice(&a_gate_table, av_ca_v2a_gate_ts, 0, 1)?;
             ax = gate_add(&ax, &v2a_out, &g_v2a[0])?;
         }
 
+        if let (Some(p), Some(t)) = (prof.as_deref_mut(), t_ca) {
+            let _ = vx.device().synchronize();
+            p.av_ca_ms += t.elapsed().as_secs_f64() * 1e3;
+        }
+
         // 4. Video FF
+        let t_ffv = if prof.is_some() { let _ = vx.device().synchronize(); Some(std::time::Instant::now()) } else { None };
         let v_mlp = get_ada_slice(&self.scale_shift_table, v_timestep, 3, 3)?;
         let vx_in = rms_adaln(&vx, &v_mlp[1], &v_mlp[0], norm_eps)?;
         let v_ff = self.ff.forward(&vx_in, chunk)?;
         drop(vx_in);
         vx = gate_add(&vx, &v_ff, &v_mlp[2])?;
 
+        if let (Some(p), Some(t)) = (prof.as_deref_mut(), t_ffv) {
+            let _ = vx.device().synchronize();
+            p.ff_v_ms += t.elapsed().as_secs_f64() * 1e3;
+        }
+
         // 5. Audio FF
+        let t_ffa = if prof.is_some() { let _ = vx.device().synchronize(); Some(std::time::Instant::now()) } else { None };
         if run_ax {
             let a_mlp = get_ada_slice(&self.audio_scale_shift_table, a_timestep, 3, 3)?;
             let ax_in = rms_adaln(&ax, &a_mlp[1], &a_mlp[0], norm_eps)?;
             let a_ff = self.audio_ff.forward(&ax_in, chunk)?;
             drop(ax_in);
             ax = gate_add(&ax, &a_ff, &a_mlp[2])?;
+        }
+
+        if let (Some(p), Some(t)) = (prof.as_deref_mut(), t_ffa) {
+            let _ = vx.device().synchronize();
+            p.ff_a_ms += t.elapsed().as_secs_f64() * 1e3;
         }
 
         Ok((vx, ax))
@@ -1162,6 +1265,8 @@ impl Ltx25Dit {
         let (vc_cos, vc_sin) = build_rope_1d_time(&v_time_mids, self.cfg.v_max_pos[0], self.cfg.rope_theta, self.cfg.a_heads, self.cfg.a_head_dim, &self.dev)?;
 
         // 5. 48 AV-Transformer blocks
+        let t_step0 = std::time::Instant::now();
+        let mut step_prof = if ltx25_profile_enabled() { Some(Ltx25StepProf::default()) } else { None };
         for blk in &self.blocks {
             (vx, ax) = blk.forward(
                 vx,
@@ -1182,7 +1287,21 @@ impl Ltx25Dit {
                 &av_ca_v2a_g,
                 self.cfg.norm_eps,
                 chunk,
+                step_prof.as_mut(),
             )?;
+        }
+        if let Some(p) = &step_prof {
+            let _ = self.dev.synchronize();
+            let tot = t_step0.elapsed().as_secs_f64();
+            let accounted = (p.attn1_qkv_ms + p.attn1_rope_ms + p.attn1_sdpa_ms + p.attn1_out_ms
+                + p.attn2_ms + p.audio_ms + p.av_ca_ms + p.ff_v_ms + p.ff_a_ms) * 1e-3;
+            println!(
+                "[Ltx25Profile] blocks48={:.2}s | attn1(qkv={:.2}s rope={:.2}s sdpa={:.2}s out={:.2}s) | attn2={:.2}s(sdpa={:.2}s) | audio={:.2}s | av_ca={:.2}s(a2v_sdpa={:.2}s v2a_sdpa={:.2}s) | ff_v={:.2}s | ff_a={:.2}s | other={:.2}s",
+                tot,
+                p.attn1_qkv_ms * 1e-3, p.attn1_rope_ms * 1e-3, p.attn1_sdpa_ms * 1e-3, p.attn1_out_ms * 1e-3,
+                p.attn2_ms * 1e-3, p.attn2_sdpa_ms * 1e-3, p.audio_ms * 1e-3, p.av_ca_ms * 1e-3, p.a2v_sdpa_ms * 1e-3, p.v2a_sdpa_ms * 1e-3, p.ff_v_ms * 1e-3, p.ff_a_ms * 1e-3,
+                (tot - accounted).max(0.0)
+            );
         }
 
         // 6. Output normalization, scale/shift, unpatchify (table [2, dim] + emb [B, N, 1, dim])

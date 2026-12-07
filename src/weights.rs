@@ -1552,12 +1552,16 @@ impl QLinear {
         let x2 = x.reshape((rows, k))?;
 
         let is_f32 = x.dtype() == DType::F32;
+        let mmq_cap = std::env::var("H3_MMQ_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1024);
         let chunk = if is_f32 {
             if chunk == 0 { 4096 } else { chunk }
         } else if chunk == 0 {
-            1024
+            mmq_cap
         } else {
-            chunk.min(1024)
+            chunk.min(mmq_cap)
         };
         let dev = x.device();
         let _is_q5k = matches!(self.fmt, QFormat::GgufQuant { gtype: GgmlType::Q5K });
@@ -1582,8 +1586,9 @@ impl QLinear {
                     })?
                 }
                 QFormat::GgufQuant { gtype: GgmlType::Q4K } => {
+                    let out_dt = if matches!(x.dtype(), DType::F16 | DType::BF16 | DType::F32) { x.dtype() } else { DType::BF16 };
                     crate::dit::prof::time("  mmq_q4k gemm", dev, || {
-                        kernels::mmq_q4_k(&xc, &raw.w, self.out_features, self.in_features)
+                        kernels::mmq_q4_k_with_dtype(&xc, &raw.w, self.out_features, self.in_features, out_dt)
                     })?
                 }
                 QFormat::GgufQuant { gtype: GgmlType::IQ4XS } => {
@@ -1602,8 +1607,9 @@ impl QLinear {
                     })?
                 }
                 QFormat::GgufQuant { gtype: GgmlType::Q6K } => {
+                    let out_dt = if matches!(x.dtype(), DType::F16 | DType::BF16 | DType::F32) { x.dtype() } else { DType::BF16 };
                     crate::dit::prof::time("  mmq_q6k gemm", dev, || {
-                        kernels::mmq_q6_k(&xc, &raw.w, self.out_features, self.in_features)
+                        kernels::mmq_q6_k_with_dtype(&xc, &raw.w, self.out_features, self.in_features, out_dt)
                     })?
                 }
                 QFormat::GgufQuant { gtype: GgmlType::Q8_0 } => {

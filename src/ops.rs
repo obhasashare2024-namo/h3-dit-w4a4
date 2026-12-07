@@ -616,7 +616,19 @@ fn attention_2d_online_lse(
 
 /// 2D chunked online softmax attention in F32 (no flash kernel).
 pub fn attention_fallback(q: &Tensor, k: &Tensor, v: &Tensor, scale: f32, causal: bool) -> Result<Tensor> {
-    let (out_f32, _) = attention_2d_online_lse(q, k, v, scale, causal, None, 0, 0, q.dim(1)?, k.dim(1)?)?;
+    let (b, sq, h, d) = q.dims4()?;
+    let (_bk, sk, hk, _dk) = k.dims4()?;
+    if !causal && d <= 64 && sq > 0 && sk > 0 && (sq <= 128 || sk <= 128) && q.device().is_cuda() && h % hk == 0 {
+        let rep = h / hk;
+        let qt = q.transpose(1, 2)?.contiguous()?.to_dtype(DType::F32)?;
+        let kt = expand_kv_f32(k, rep)?.transpose(2, 3)?.contiguous()?;
+        let vt = expand_kv_f32(v, rep)?;
+        let scores = (qt.matmul(&kt)? * (scale as f64))?;
+        let probs = candle_nn::ops::softmax_last_dim(&scores)?;
+        let out_f32 = probs.matmul(&vt)?.transpose(1, 2)?.contiguous()?;
+        return Ok(out_f32.to_dtype(q.dtype())?);
+    }
+    let (out_f32, _) = attention_2d_online_lse(q, k, v, scale, causal, None, 0, 0, sq, sk)?;
     Ok(out_f32.to_dtype(q.dtype())?)
 }
 
