@@ -1172,6 +1172,138 @@ impl NaDiffBlock {
         self.fwd_valid_slice(x.clone(), ctx.clone(), modulation, rope, 0, x.dim(1)?)
     }
 
+    /// DEF-436: Two-pass Stage 5 layer execution for large frames (e.g. 1080p).
+    /// Pass A computes pointwise (context_proj + norm1 + qkv + qk_norm + rope) once over all `t5` frames
+    /// and caches F16 Q/K/V + updated `x_plus_ctx` in Host RAM.
+    /// Pass B runs `na3d_fwd_q_slice` + `proj` + residual + `mlp` over `chunk_t` windows.
+    fn fwd_layer_two_pass(
+        &self,
+        dx_cpu: &Tensor,
+        ctx_cpu: &Tensor,
+        modulation: &[Tensor],
+        rope_cpu: (&Tensor, &Tensor),
+        chunk_t: usize,
+        kernel_t: usize,
+        dev: &Device,
+    ) -> Result<Tensor> {
+        let (b, t5, h5, w5, c5) = dx_cpu.dims5()?;
+        let sc_msa = (&modulation[0] + &self.scale_shift_table.narrow(0, 0, 1)?.reshape((1, 1, 1, 1, c5))?)?;
+        let sh_msa = (&modulation[1] + &self.scale_shift_table.narrow(0, 1, 1)?.reshape((1, 1, 1, 1, c5))?)?;
+        let sc_mlp = (&modulation[3] + &self.scale_shift_table.narrow(0, 3, 1)?.reshape((1, 1, 1, 1, c5))?)?;
+        let sh_mlp = (&modulation[4] + &self.scale_shift_table.narrow(0, 4, 1)?.reshape((1, 1, 1, 1, c5))?)?;
+        let scale = (self.attn.head_dim as f32).sqrt().recip();
+        let q_w = (&self.attn.q_norm * (scale as f64))?;
+
+        let mut x_plus_ctx_chunks = Vec::with_capacity(t5);
+        let mut q_chunks = Vec::with_capacity(t5);
+        let mut k_chunks = Vec::with_capacity(t5);
+        let mut v_chunks = Vec::with_capacity(t5);
+
+        // Pass A: exact t5=73 frames, zero halo redundancy
+        for t0 in 0..t5 {
+            let xc = to_device_exact(&dx_cpu.narrow(1, t0, 1)?, dev)?;
+            let cc = to_device_exact(&ctx_cpu.narrow(1, t0, 1)?, dev)?;
+            let cp = self.context_proj.forward(&cc.reshape((b * h5 * w5, c5))?)?.reshape((b, 1, h5, w5, c5))?;
+            drop(cc);
+            let x_sum = (&xc + &cp)?;
+            drop(xc);
+            drop(cp);
+            x_plus_ctx_chunks.push(x_sum.to_device(&Device::Cpu)?);
+
+            let n = ops::rms_norm(&x_sum, Some(&self.norm1), 1e-6)?;
+            drop(x_sum);
+            let sl = n.broadcast_mul(&(&sc_msa + 1.0)?)?.broadcast_add(&sh_msa)?;
+            drop(n);
+
+            let qkv = self.attn.qkv.forward(&sl.reshape((b * h5 * w5, c5))?)?
+                .reshape((b, h5 * w5, 3, self.attn.heads, self.attn.head_dim))?;
+            drop(sl);
+            let qc = ops::rms_norm(&qkv.narrow(2, 0, 1)?.squeeze(2)?, Some(&q_w), 1e-6)?;
+            let kc = ops::rms_norm(&qkv.narrow(2, 1, 1)?.squeeze(2)?, Some(&self.attn.k_norm), 1e-6)?;
+            let vc = qkv.narrow(2, 2, 1)?.squeeze(2)?;
+            drop(qkv);
+
+            let s_off = t0 * h5 * w5;
+            let s_len = h5 * w5;
+            let cos_sl = to_device_exact(&rope_cpu.0.narrow(1, s_off, s_len)?, dev)?;
+            let sin_sl = to_device_exact(&rope_cpu.1.narrow(1, s_off, s_len)?, dev)?;
+            let qc = kernels::rope_ltx25(&qc, &cos_sl, &sin_sl, false)?;
+            let kc = kernels::rope_ltx25(&kc, &cos_sl, &sin_sl, false)?;
+            drop(cos_sl);
+            drop(sin_sl);
+
+            q_chunks.push(qc.reshape((b, 1, h5, w5, self.attn.heads, self.attn.head_dim))?.to_dtype(DType::F16)?.to_device(&Device::Cpu)?);
+            k_chunks.push(kc.reshape((b, 1, h5, w5, self.attn.heads, self.attn.head_dim))?.to_dtype(DType::F16)?.to_device(&Device::Cpu)?);
+            v_chunks.push(vc.reshape((b, 1, h5, w5, self.attn.heads, self.attn.head_dim))?.to_dtype(DType::F16)?.to_device(&Device::Cpu)?);
+        }
+        crate::kernels::trim_pool();
+
+        let x_plus_ctx_cpu = Tensor::cat(&x_plus_ctx_chunks, 1)?;
+        drop(x_plus_ctx_chunks);
+        let q_cpu = Tensor::cat(&q_chunks, 1)?;
+        drop(q_chunks);
+        let k_cpu = Tensor::cat(&k_chunks, 1)?;
+        drop(k_chunks);
+        let v_cpu = Tensor::cat(&v_chunks, 1)?;
+        drop(v_chunks);
+
+        // Pass B: na3d + proj + residual + mlp over chunk_t windows
+        let halo = kernel_t / 2;
+        let f32_na = std::env::var("H3_LTX25_VAE_F32_NA").map(|v| v == "1").unwrap_or(false);
+        let mut next_chunks = Vec::with_capacity(t5.div_ceil(chunk_t));
+        let mut c_start = 0usize;
+        while c_start < t5 {
+            let c_end = (c_start + chunk_t).min(t5);
+            let mut h_start = c_start.saturating_sub(halo);
+            let mut h_end = (c_end + halo).min(t5);
+            if h_start == 0 { h_end = h_end.max(kernel_t.min(t5)); }
+            if h_end == t5 { h_start = h_start.min(t5.saturating_sub(kernel_t)); }
+            let h_len = h_end - h_start;
+            let valid_offset = c_start - h_start;
+            let valid_len = c_end - c_start;
+
+            let out_cpu = {
+                let mut q_sl = to_device_exact(&q_cpu.narrow(1, c_start, valid_len)?, dev)?;
+                let mut k_sl = to_device_exact(&k_cpu.narrow(1, h_start, h_len)?, dev)?;
+                let mut v_sl = to_device_exact(&v_cpu.narrow(1, h_start, h_len)?, dev)?;
+                if f32_na {
+                    q_sl = q_sl.to_dtype(DType::F32)?;
+                    k_sl = k_sl.to_dtype(DType::F32)?;
+                    v_sl = v_sl.to_dtype(DType::F32)?;
+                }
+                let att = kernels::na3d_fwd_q_slice(&q_sl, &k_sl, &v_sl, self.attn.kernel, (false, false, false), 1.0, valid_offset)?
+                    .to_dtype(DType::F32)?
+                    .reshape((b, valid_len, h5, w5, c5))?;
+                drop(q_sl);
+                drop(k_sl);
+                drop(v_sl);
+
+                let frame_chunk = ((2usize << 25) / (h5 * w5 * c5).max(1)).max(1).min(valid_len);
+                let mut outs = Vec::new();
+                let mut t1 = 0usize;
+                while t1 < valid_len {
+                    let tc = frame_chunk.min(valid_len - t1);
+                    let sl = att.narrow(1, t1, tc)?.reshape((b * tc * h5 * w5, c5))?;
+                    let p = self.attn.proj.forward(&sl)?.reshape((b, tc, h5, w5, c5))?;
+                    outs.push(p);
+                    t1 += tc;
+                }
+                drop(att);
+                let y = if outs.len() == 1 { outs.pop().unwrap() } else { Tensor::cat(&outs, 1)? };
+                let x_res = to_device_exact(&x_plus_ctx_cpu.narrow(1, c_start, valid_len)?, dev)?;
+                let h1 = (x_res + y)?;
+                self.mlp.fwd5d(&h1, |s| {
+                    let n = ops::rms_norm(s, Some(&self.norm2), 1e-6)?;
+                    Ok(n.broadcast_mul(&(&sc_mlp + 1.0)?)?.broadcast_add(&sh_mlp)?)
+                })?.contiguous()?.to_device(&Device::Cpu)?
+            };
+            crate::kernels::trim_pool();
+            next_chunks.push(out_cpu);
+            c_start += chunk_t;
+        }
+        Ok(Tensor::cat(&next_chunks, 1)?)
+    }
+
     fn fwd_valid_slice(&self, x: Tensor, ctx: Tensor, modulation: &[Tensor], rope: (&Tensor, &Tensor), valid_offset: usize, valid_len: usize) -> Result<Tensor> {
         let (b, t, h, w, _) = x.dims5()?;
         let frame_chunk = (65536usize / (h * w).max(1)).max(1).min(t);
@@ -1726,42 +1858,48 @@ impl Ltx25VideoVae {
             let fv = crate::config::vram_info().map(|(f, _)| f as f64 / 1e9).unwrap_or(0.0);
             log::info(&format!("LTX-2.5 VideoVAE Stage5 start: t5={} h5={} w5={} chunk_t={} free={:.2}GB", t5, h5, w5, chunk_t, fv));
         }
+        let use_two_pass = (t5 * h5 * w5 * c5 * 4 > 512_000_000)
+            && std::env::var("H3_LTX25_VAE_TWO_PASS").map(|v| v != "0").unwrap_or(true);
         for (li, blk) in self.diff_blocks.iter().enumerate() {
             let l_t0 = std::time::Instant::now();
-            let mut next_chunks: Vec<Tensor> = Vec::with_capacity(t5.div_ceil(chunk_t));
-            let mut c_start = 0usize;
-            while c_start < t5 {
-                let c_end = (c_start + chunk_t).min(t5);
-                let mut h_start = c_start.saturating_sub(halo);
-                let mut h_end = (c_end + halo).min(t5);
-                if h_start == 0 {
-                    h_end = h_end.max(kernel_t.min(t5));
-                }
-                if h_end == t5 {
-                    h_start = h_start.min(t5.saturating_sub(kernel_t));
-                }
-                let h_len = h_end - h_start;
-                let valid_offset = c_start - h_start;
-                let valid_len = c_end - c_start;
+            if use_two_pass {
+                dx_cpu = blk.fwd_layer_two_pass(&dx_cpu, &context_cpu, &modulation, (&rope5_cpu.0, &rope5_cpu.1), chunk_t, kernel_t, &self.dev)?;
+            } else {
+                let mut next_chunks: Vec<Tensor> = Vec::with_capacity(t5.div_ceil(chunk_t));
+                let mut c_start = 0usize;
+                while c_start < t5 {
+                    let c_end = (c_start + chunk_t).min(t5);
+                    let mut h_start = c_start.saturating_sub(halo);
+                    let mut h_end = (c_end + halo).min(t5);
+                    if h_start == 0 {
+                        h_end = h_end.max(kernel_t.min(t5));
+                    }
+                    if h_end == t5 {
+                        h_start = h_start.min(t5.saturating_sub(kernel_t));
+                    }
+                    let h_len = h_end - h_start;
+                    let valid_offset = c_start - h_start;
+                    let valid_len = c_end - c_start;
 
-                let valid_cpu = {
-                    let big_s5 = h_len * h5 * w5 * c5 * 4 > 512_000_000;
-                    let dx_c_raw = dx_cpu.narrow(1, h_start, h_len)?.contiguous()?;
-                    let ctx_c_raw = context_cpu.narrow(1, h_start, h_len)?.contiguous()?;
-                    let dx_c = if big_s5 { dx_c_raw } else { dx_c_raw.to_device(&self.dev)? };
-                    let ctx_c = if big_s5 { ctx_c_raw } else { ctx_c_raw.to_device(&self.dev)? };
-                    let r0_raw = rope5_cpu.0.narrow(1, h_start * h5 * w5, h_len * h5 * w5)?.contiguous()?;
-                    let r1_raw = rope5_cpu.1.narrow(1, h_start * h5 * w5, h_len * h5 * w5)?.contiguous()?;
-                    let r0 = if big_s5 { r0_raw } else { r0_raw.to_device(&self.dev)? };
-                    let r1 = if big_s5 { r1_raw } else { r1_raw.to_device(&self.dev)? };
-                    let out_c = blk.fwd_valid_slice(dx_c, ctx_c, &modulation, (&r0, &r1), valid_offset, valid_len)?;
-                    out_c.contiguous()?.to_device(&Device::Cpu)?
-                };
-                crate::kernels::trim_pool();
-                next_chunks.push(valid_cpu);
-                c_start += chunk_t;
+                    let valid_cpu = {
+                        let big_s5 = h_len * h5 * w5 * c5 * 4 > 512_000_000;
+                        let dx_c_raw = dx_cpu.narrow(1, h_start, h_len)?.contiguous()?;
+                        let ctx_c_raw = context_cpu.narrow(1, h_start, h_len)?.contiguous()?;
+                        let dx_c = if big_s5 { dx_c_raw } else { dx_c_raw.to_device(&self.dev)? };
+                        let ctx_c = if big_s5 { ctx_c_raw } else { ctx_c_raw.to_device(&self.dev)? };
+                        let r0_raw = rope5_cpu.0.narrow(1, h_start * h5 * w5, h_len * h5 * w5)?.contiguous()?;
+                        let r1_raw = rope5_cpu.1.narrow(1, h_start * h5 * w5, h_len * h5 * w5)?.contiguous()?;
+                        let r0 = if big_s5 { r0_raw } else { r0_raw.to_device(&self.dev)? };
+                        let r1 = if big_s5 { r1_raw } else { r1_raw.to_device(&self.dev)? };
+                        let out_c = blk.fwd_valid_slice(dx_c, ctx_c, &modulation, (&r0, &r1), valid_offset, valid_len)?;
+                        out_c.contiguous()?.to_device(&Device::Cpu)?
+                    };
+                    crate::kernels::trim_pool();
+                    next_chunks.push(valid_cpu);
+                    c_start += chunk_t;
+                }
+                dx_cpu = Tensor::cat(&next_chunks, 1)?;
             }
-            dx_cpu = Tensor::cat(&next_chunks, 1)?;
             log::info(&format!("LTX-2.5 VideoVAE Stage5 layer {}/{} done in {:.2}s", li + 1, self.diff_blocks.len(), l_t0.elapsed().as_secs_f64()));
         }
         drop(context_cpu);
