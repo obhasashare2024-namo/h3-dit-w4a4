@@ -1008,17 +1008,20 @@ impl NaAttn3d {
             }
             t0 += tc;
         }
-        let x_sl = if add_residual { Some(if q_t_off == 0 && q_t_len == t { to_device_exact(&x, &dev)? } else { to_device_exact(&x.narrow(1, q_t_off, q_t_len)?, &dev)? }) } else { None };
-        drop(x);
+        let x_sl_cpu = if add_residual { Some(if q_t_off == 0 && q_t_len == t { x } else { x.narrow(1, q_t_off, q_t_len)? }) } else { drop(x); None };
         crate::kernels::trim_pool();
+        let f32_na = use_f16_kv && std::env::var("H3_LTX25_VAE_F32_NA").map(|v| v == "1").unwrap_or(false);
         let q_all_raw = if qs.len() == 1 { qs.pop().unwrap() } else { Tensor::cat(&qs, 1)? };
         drop(qs);
         let q_start_in_raw = if frame_chunk == 1 { 0 } else { q_t_off % frame_chunk };
         let q_all = if q_all_raw.dim(1)? == q_t_len { q_all_raw } else { q_all_raw.narrow(1, q_start_in_raw, q_t_len)?.contiguous()? };
-        let k_all = (if ks.len() == 1 { ks.pop().unwrap() } else { Tensor::cat(&ks, 1)? }).to_device(&dev)?;
+        let q_all = if f32_na { q_all.to_dtype(DType::F32)? } else { q_all };
+        let k_cat = if ks.len() == 1 { ks.pop().unwrap() } else { Tensor::cat(&ks, 1)? };
         drop(ks);
-        let v_all = (if vs.len() == 1 { vs.pop().unwrap() } else { Tensor::cat(&vs, 1)? }).to_device(&dev)?;
+        let k_all = if f32_na { k_cat.to_dtype(DType::F32)?.to_device(&dev)? } else { k_cat.to_device(&dev)? };
+        let v_cat = if vs.len() == 1 { vs.pop().unwrap() } else { Tensor::cat(&vs, 1)? };
         drop(vs);
+        let v_all = if f32_na { v_cat.to_dtype(DType::F32)?.to_device(&dev)? } else { v_cat.to_device(&dev)? };
 
 
         let kernel_t = self.kernel.0;
@@ -1071,9 +1074,11 @@ impl NaAttn3d {
             outs.push(p);
             t1 += tc;
         }
+        drop(att);
         let y = if outs.len() == 1 { outs.pop().unwrap() } else { Tensor::cat(&outs, 1)? };
-        let _ = dev;
-        if let Some(x_sl) = x_sl {
+        if let Some(x_sl_cpu) = x_sl_cpu {
+            let x_sl = to_device_exact(&x_sl_cpu, &dev)?;
+            drop(x_sl_cpu);
             Ok((x_sl + y)?)
         } else {
             Ok(y)
