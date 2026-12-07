@@ -901,6 +901,34 @@ fn na_rope_tables(t: usize, h: usize, w: usize, head_dim: usize, base: f64, dev:
     Ok((Tensor::from_vec(cos_v, shape, dev)?, Tensor::from_vec(sin_v, shape, dev)?))
 }
 
+/// Materialize a (possibly narrowed) CPU tensor view into an exact-size buffer on `dev`,
+/// avoiding Candle's `to_device` uploading the entire parent backing storage when `is_contiguous()` is true.
+fn to_device_exact(t: &Tensor, dev: &Device) -> Result<Tensor> {
+    if t.device().same_device(dev) {
+        return Ok(t.clone());
+    }
+    if dev.is_cpu() || !t.device().is_cpu() {
+        return Ok(t.to_device(dev)?);
+    }
+    let (st, lay) = t.storage_and_layout();
+    if let candle_core::Storage::Cpu(cs) = &*st {
+        let blen = match t.dtype() {
+            DType::F32 => cs.as_slice::<f32>()?.len(),
+            DType::F16 => cs.as_slice::<half::f16>()?.len(),
+            _ => usize::MAX,
+        };
+        if lay.start_offset() == 0 && t.elem_count() == blen {
+            return Ok(t.to_device(dev)?);
+        }
+    }
+    let dims = t.dims().to_vec();
+    match t.dtype() {
+        DType::F32 => Ok(Tensor::from_vec(t.flatten_all()?.to_vec1::<f32>()?, dims, dev)?),
+        DType::F16 => Ok(Tensor::from_vec(t.flatten_all()?.to_vec1::<half::f16>()?, dims, dev)?),
+        _ => Ok(t.force_contiguous()?.to_device(dev)?),
+    }
+}
+
 struct NaAttn3d {
     dim: usize,
     heads: usize,
@@ -928,15 +956,17 @@ impl NaAttn3d {
     }
 
     fn fwd5d<F: Fn(&Tensor) -> Result<Tensor>>(&self, x: &Tensor, pre_fn: F, rope: (&Tensor, &Tensor), add_residual: bool) -> Result<Tensor> {
-        self.fwd5d_q_slice(x, pre_fn, rope, add_residual, 0, x.dim(1)?)
+        self.fwd5d_q_slice(x.clone(), pre_fn, rope, add_residual, 0, x.dim(1)?)
     }
 
-    fn fwd5d_q_slice<F: Fn(&Tensor) -> Result<Tensor>>(&self, x: &Tensor, pre_fn: F, rope: (&Tensor, &Tensor), add_residual: bool, q_t_off: usize, q_t_len: usize) -> Result<Tensor> {
+    fn fwd5d_q_slice<F: Fn(&Tensor) -> Result<Tensor>>(&self, x: Tensor, pre_fn: F, rope: (&Tensor, &Tensor), add_residual: bool, q_t_off: usize, q_t_len: usize) -> Result<Tensor> {
         let (b, t, h, w, _) = x.dims5()?;
         let scale = (self.head_dim as f32).sqrt().recip();
         let q_w = (&self.q_norm * (scale as f64))?;
-        let dev = x.device();
-        let frame_chunk = ((2usize << 25) / (h * w * self.dim).max(1)).max(1).min(t);
+        let dev = self.q_norm.device().clone();
+        let use_f16_kv = dev.is_cuda() && (t * h * w * self.dim * 4 > 512_000_000);
+        let frame_chunk = if use_f16_kv { 1 } else { ((2usize << 25) / (h * w * self.dim).max(1)).max(1).min(t) };
+
 
         let mut qs = Vec::new();
         let mut ks = Vec::new();
@@ -944,7 +974,8 @@ impl NaAttn3d {
         let mut t0 = 0usize;
         while t0 < t {
             let tc = frame_chunk.min(t - t0);
-            let sl = pre_fn(&x.narrow(1, t0, tc)?)?;
+            let x_tc = to_device_exact(&x.narrow(1, t0, tc)?, &dev)?;
+            let sl = pre_fn(&x_tc)?;
             let qkv = self.qkv.forward(&sl.reshape((b * tc * h * w, self.dim))?)?;
             let qkv = qkv.reshape((b, tc * h * w, 3, self.heads, self.head_dim))?;
             let qc = qkv.narrow(2, 0, 1)?.squeeze(2)?;
@@ -956,19 +987,39 @@ impl NaAttn3d {
 
             let s_off = t0 * h * w;
             let s_len = tc * h * w;
-            let cos_sl = rope.0.narrow(1, s_off, s_len)?;
-            let sin_sl = rope.1.narrow(1, s_off, s_len)?;
+            let cos_sl = to_device_exact(&rope.0.narrow(1, s_off, s_len)?, &dev)?;
+            let sin_sl = to_device_exact(&rope.1.narrow(1, s_off, s_len)?, &dev)?;
             let qc = kernels::rope_ltx25(&qc, &cos_sl, &sin_sl, false)?;
             let kc = kernels::rope_ltx25(&kc, &cos_sl, &sin_sl, false)?;
 
-            qs.push(qc.reshape(&[b, tc, h, w, self.heads, self.head_dim][..])?);
-            ks.push(kc.reshape(&[b, tc, h, w, self.heads, self.head_dim][..])?);
-            vs.push(vc.reshape(&[b, tc, h, w, self.heads, self.head_dim][..])?);
+            // use_f16_kv hoisted above loop
+            let kr = kc.reshape(&[b, tc, h, w, self.heads, self.head_dim][..])?;
+            let vr = vc.reshape(&[b, tc, h, w, self.heads, self.head_dim][..])?;
+            let qr = qc.reshape(&[b, tc, h, w, self.heads, self.head_dim][..])?;
+            let in_q = (t0 + tc) > q_t_off && t0 < (q_t_off + q_t_len);
+            if use_f16_kv {
+                if in_q { qs.push(qr.to_dtype(DType::F16)?); }
+                ks.push(kr.to_dtype(DType::F16)?.to_device(&Device::Cpu)?);
+                vs.push(vr.to_dtype(DType::F16)?.to_device(&Device::Cpu)?);
+            } else {
+                if in_q { qs.push(qr); }
+                ks.push(kr);
+                vs.push(vr);
+            }
             t0 += tc;
         }
-        let q_all = if qs.len() == 1 { qs.pop().unwrap() } else { Tensor::cat(&qs, 1)? };
-        let k_all = if ks.len() == 1 { ks.pop().unwrap() } else { Tensor::cat(&ks, 1)? };
-        let v_all = if vs.len() == 1 { vs.pop().unwrap() } else { Tensor::cat(&vs, 1)? };
+        let x_sl = if add_residual { Some(if q_t_off == 0 && q_t_len == t { to_device_exact(&x, &dev)? } else { to_device_exact(&x.narrow(1, q_t_off, q_t_len)?, &dev)? }) } else { None };
+        drop(x);
+        crate::kernels::trim_pool();
+        let q_all_raw = if qs.len() == 1 { qs.pop().unwrap() } else { Tensor::cat(&qs, 1)? };
+        drop(qs);
+        let q_start_in_raw = if frame_chunk == 1 { 0 } else { q_t_off % frame_chunk };
+        let q_all = if q_all_raw.dim(1)? == q_t_len { q_all_raw } else { q_all_raw.narrow(1, q_start_in_raw, q_t_len)?.contiguous()? };
+        let k_all = (if ks.len() == 1 { ks.pop().unwrap() } else { Tensor::cat(&ks, 1)? }).to_device(&dev)?;
+        drop(ks);
+        let v_all = (if vs.len() == 1 { vs.pop().unwrap() } else { Tensor::cat(&vs, 1)? }).to_device(&dev)?;
+        drop(vs);
+
 
         let kernel_t = self.kernel.0;
         let halo = kernel_t / 2;
@@ -991,9 +1042,9 @@ impl NaAttn3d {
                 if he == t { hs = hs.min(t.saturating_sub(kernel_t)); }
                 let hlen = he - hs;
                 let a_cpu = {
-                    let qc = q_cpu.narrow(1, hs, hlen)?.contiguous()?.to_device(dev)?;
-                    let kc = k_cpu.narrow(1, hs, hlen)?.contiguous()?.to_device(dev)?;
-                    let vc = v_cpu.narrow(1, hs, hlen)?.contiguous()?.to_device(dev)?;
+                    let qc = to_device_exact(&q_cpu.narrow(1, hs, hlen)?, &dev)?;
+                    let kc = to_device_exact(&k_cpu.narrow(1, hs, hlen)?, &dev)?;
+                    let vc = to_device_exact(&v_cpu.narrow(1, hs, hlen)?, &dev)?;
                     let ac = kernels::na3d_fwd(&qc, &kc, &vc, self.kernel, (false, false, false), 1.0)?;
                     ac.narrow(1, cs - hs, ce - cs)?.contiguous()?.to_device(&Device::Cpu)?
                 };
@@ -1001,10 +1052,10 @@ impl NaAttn3d {
                 att_chunks.push(a_cpu);
                 cs += na_chunk_t;
             }
-            Tensor::cat(&att_chunks, 1)?.to_device(dev)?.reshape((b, t, h, w, self.dim))?
+            Tensor::cat(&att_chunks, 1)?.to_device(&dev)?.reshape((b, t, h, w, self.dim))?
         } else {
-            let q_sl = if q_t_off == 0 && q_t_len == t { q_all } else { q_all.narrow(1, q_t_off, q_t_len)?.contiguous()? };
-            let att = kernels::na3d_fwd_q_slice(&q_sl, &k_all, &v_all, self.kernel, (false, false, false), 1.0, q_t_off)?;
+            let q_sl = q_all;
+            let att = kernels::na3d_fwd_q_slice(&q_sl, &k_all, &v_all, self.kernel, (false, false, false), 1.0, q_t_off)?.to_dtype(DType::F32)?;
             drop(q_sl);
             drop(k_all);
             drop(v_all);
@@ -1022,8 +1073,7 @@ impl NaAttn3d {
         }
         let y = if outs.len() == 1 { outs.pop().unwrap() } else { Tensor::cat(&outs, 1)? };
         let _ = dev;
-        if add_residual {
-            let x_sl = if q_t_off == 0 && q_t_len == t { x.clone() } else { x.narrow(1, q_t_off, q_t_len)? };
+        if let Some(x_sl) = x_sl {
             Ok((x_sl + y)?)
         } else {
             Ok(y)
@@ -1114,22 +1164,27 @@ impl NaDiffBlock {
     }
 
     fn fwd(&self, x: &Tensor, ctx: &Tensor, modulation: &[Tensor], rope: (&Tensor, &Tensor)) -> Result<Tensor> {
-        self.fwd_valid_slice(x, ctx, modulation, rope, 0, x.dim(1)?)
+        self.fwd_valid_slice(x.clone(), ctx.clone(), modulation, rope, 0, x.dim(1)?)
     }
 
-    fn fwd_valid_slice(&self, x: &Tensor, ctx: &Tensor, modulation: &[Tensor], rope: (&Tensor, &Tensor), valid_offset: usize, valid_len: usize) -> Result<Tensor> {
+    fn fwd_valid_slice(&self, x: Tensor, ctx: Tensor, modulation: &[Tensor], rope: (&Tensor, &Tensor), valid_offset: usize, valid_len: usize) -> Result<Tensor> {
         let (b, t, h, w, _) = x.dims5()?;
         let frame_chunk = (65536usize / (h * w).max(1)).max(1).min(t);
         let mut ctx_adds = Vec::new();
         let mut t0 = 0usize;
+        let x_dev = x.device().clone();
+        let c_dev = self.norm1.device().clone();
         while t0 < t {
             let tc = frame_chunk.min(t - t0);
-            let sl = ctx.narrow(1, t0, tc)?.reshape((b * tc * h * w, self.dim))?;
-            ctx_adds.push(self.context_proj.forward(&sl)?.reshape((b, tc, h, w, self.dim))?);
+            let sl = to_device_exact(&ctx.narrow(1, t0, tc)?, &c_dev)?.reshape((b * tc * h * w, self.dim))?;
+            let p = self.context_proj.forward(&sl)?.reshape((b, tc, h, w, self.dim))?.to_device(&x_dev)?;
+            ctx_adds.push(p);
             t0 += tc;
         }
         let ctx_p = if ctx_adds.len() == 1 { ctx_adds.pop().unwrap() } else { Tensor::cat(&ctx_adds, 1)? };
-        let x = (x + ctx_p)?;
+        drop(ctx);
+        let x = (&x + &ctx_p)?;
+        drop(ctx_p);
 
         let sc_msa = (&modulation[0] + &self.scale_shift_table.narrow(0, 0, 1)?.reshape((1, 1, 1, 1, self.dim))?)?;
         let sh_msa = (&modulation[1] + &self.scale_shift_table.narrow(0, 1, 1)?.reshape((1, 1, 1, 1, self.dim))?)?;
@@ -1137,9 +1192,10 @@ impl NaDiffBlock {
         let sh_mlp = (&modulation[4] + &self.scale_shift_table.narrow(0, 4, 1)?.reshape((1, 1, 1, 1, self.dim))?)?;
 
         let prof = std::env::var("H3_VAE_PROFILE").map(|v| v == "1").unwrap_or(false);
+
         let t_attn = std::time::Instant::now();
         let h1 = self.attn.fwd5d_q_slice(
-            &x,
+            x,
             |s| {
                 let n = ops::rms_norm(s, Some(&self.norm1), 1e-6)?;
                 Ok(n.broadcast_mul(&(&sc_msa + 1.0)?)?.broadcast_add(&sh_msa)?)
@@ -1149,13 +1205,13 @@ impl NaDiffBlock {
             valid_offset,
             valid_len,
         )?;
-        if prof { let _ = x.device().synchronize(); println!("[VAE_PROF] diff_blk attn: {:.3}s", t_attn.elapsed().as_secs_f64()); }
+        if prof { let _ = h1.device().synchronize(); println!("[VAE_PROF] diff_blk attn: {:.3}s", t_attn.elapsed().as_secs_f64()); }
         let t_mlp = std::time::Instant::now();
         let out = self.mlp.fwd5d(&h1, |s| {
             let n = ops::rms_norm(s, Some(&self.norm2), 1e-6)?;
             Ok(n.broadcast_mul(&(&sc_mlp + 1.0)?)?.broadcast_add(&sh_mlp)?)
         })?;
-        if prof { let _ = x.device().synchronize(); println!("[VAE_PROF] diff_blk mlp: {:.3}s", t_mlp.elapsed().as_secs_f64()); }
+        if prof { let _ = out.device().synchronize(); println!("[VAE_PROF] diff_blk mlp: {:.3}s", t_mlp.elapsed().as_secs_f64()); }
         Ok(out)
     }
 }
@@ -1527,9 +1583,9 @@ impl Ltx25VideoVae {
                         if he == tc { hs = hs.min(tc.saturating_sub(kt)); }
                         let hlen = he - hs;
                         let valid_cpu = {
-                            let xc = x_cpu.narrow(1, hs, hlen)?.contiguous()?.to_device(&self.dev)?;
-                            let r0 = rope_cpu.0.narrow(1, hs * hc * wc, hlen * hc * wc)?.contiguous()?.to_device(&self.dev)?;
-                            let r1 = rope_cpu.1.narrow(1, hs * hc * wc, hlen * hc * wc)?.contiguous()?.to_device(&self.dev)?;
+                            let xc = to_device_exact(&x_cpu.narrow(1, hs, hlen)?, &self.dev)?;
+                            let r0 = to_device_exact(&rope_cpu.0.narrow(1, hs * hc * wc, hlen * hc * wc)?, &self.dev)?;
+                            let r1 = to_device_exact(&rope_cpu.1.narrow(1, hs * hc * wc, hlen * hc * wc)?, &self.dev)?;
                             let out_c = blk.fwd(&xc, (&r0, &r1))?;
                             out_c.narrow(1, cs - hs, ce - cs)?.contiguous()?.to_device(&Device::Cpu)?
                         };
@@ -1546,7 +1602,7 @@ impl Ltx25VideoVae {
                 while cs < tc {
                     let ce = (cs + det_chunk_t).min(tc);
                     let up_c = {
-                        let xc = x_cpu.narrow(1, cs, ce - cs)?.contiguous()?.to_device(&self.dev)?;
+                        let xc = to_device_exact(&x_cpu.narrow(1, cs, ce - cs)?, &self.dev)?;
                         let drop_lead = cs == 0;
                         self.upsamples[si].fwd(&xc, drop_lead)?.to_device(&Device::Cpu)?
                     };
@@ -1568,6 +1624,7 @@ impl Ltx25VideoVae {
                     crate::kernels::trim_pool();
                 }
             }
+
             println!("[Ltx25VideoVAE] stage {} done in {:.2}s (chunk_t={}/{})", si, stage_t0.elapsed().as_secs_f64(), det_chunk_t, tc);
         }
         let ctx_len = x.dim(1)?;
@@ -1640,7 +1697,7 @@ impl Ltx25VideoVae {
         let mut c0 = 0usize;
         while c0 < t5 {
             let clen = chunk_t.min(t5 - c0);
-            let xt_c = x_t_cpu.narrow(2, c0, clen)?.contiguous()?.to_device(&self.dev)?;
+            let xt_c = to_device_exact(&x_t_cpu.narrow(2, c0, clen)?, &self.dev)?;
             let pat_c = patchify_hw4(&xt_c)?.permute((0, 2, 3, 4, 1))?.contiguous()?;
             let dx_c = self
                 .conv_in_x_t
@@ -1660,6 +1717,10 @@ impl Ltx25VideoVae {
         let halo = kernel_t / 2;
 
         let s5_t0 = std::time::Instant::now();
+        {
+            let fv = crate::config::vram_info().map(|(f, _)| f as f64 / 1e9).unwrap_or(0.0);
+            log::info(&format!("LTX-2.5 VideoVAE Stage5 start: t5={} h5={} w5={} chunk_t={} free={:.2}GB", t5, h5, w5, chunk_t, fv));
+        }
         for (li, blk) in self.diff_blocks.iter().enumerate() {
             let l_t0 = std::time::Instant::now();
             let mut next_chunks: Vec<Tensor> = Vec::with_capacity(t5.div_ceil(chunk_t));
@@ -1679,11 +1740,16 @@ impl Ltx25VideoVae {
                 let valid_len = c_end - c_start;
 
                 let valid_cpu = {
-                    let dx_c = dx_cpu.narrow(1, h_start, h_len)?.contiguous()?.to_device(&self.dev)?;
-                    let ctx_c = context_cpu.narrow(1, h_start, h_len)?.contiguous()?.to_device(&self.dev)?;
-                    let r0 = rope5_cpu.0.narrow(1, h_start * h5 * w5, h_len * h5 * w5)?.contiguous()?.to_device(&self.dev)?;
-                    let r1 = rope5_cpu.1.narrow(1, h_start * h5 * w5, h_len * h5 * w5)?.contiguous()?.to_device(&self.dev)?;
-                    let out_c = blk.fwd_valid_slice(&dx_c, &ctx_c, &modulation, (&r0, &r1), valid_offset, valid_len)?;
+                    let big_s5 = h_len * h5 * w5 * c5 * 4 > 512_000_000;
+                    let dx_c_raw = dx_cpu.narrow(1, h_start, h_len)?.contiguous()?;
+                    let ctx_c_raw = context_cpu.narrow(1, h_start, h_len)?.contiguous()?;
+                    let dx_c = if big_s5 { dx_c_raw } else { dx_c_raw.to_device(&self.dev)? };
+                    let ctx_c = if big_s5 { ctx_c_raw } else { ctx_c_raw.to_device(&self.dev)? };
+                    let r0_raw = rope5_cpu.0.narrow(1, h_start * h5 * w5, h_len * h5 * w5)?.contiguous()?;
+                    let r1_raw = rope5_cpu.1.narrow(1, h_start * h5 * w5, h_len * h5 * w5)?.contiguous()?;
+                    let r0 = if big_s5 { r0_raw } else { r0_raw.to_device(&self.dev)? };
+                    let r1 = if big_s5 { r1_raw } else { r1_raw.to_device(&self.dev)? };
+                    let out_c = blk.fwd_valid_slice(dx_c, ctx_c, &modulation, (&r0, &r1), valid_offset, valid_len)?;
                     out_c.contiguous()?.to_device(&Device::Cpu)?
                 };
                 crate::kernels::trim_pool();
@@ -1701,7 +1767,7 @@ impl Ltx25VideoVae {
         while c0 < t5 {
             let clen = chunk_t.min(t5 - c0);
             let pix_c = {
-                let dx_c = dx_cpu.narrow(1, c0, clen)?.contiguous()?.to_device(&self.dev)?;
+                let dx_c = to_device_exact(&dx_cpu.narrow(1, c0, clen)?, &self.dev)?;
                 let out_norm = ops::rms_norm(&dx_c, Some(&self.norm_out), 1e-6)?;
                 let out_pat = self
                     .conv_out
@@ -1840,4 +1906,5 @@ mod ltx25_tests {
         assert!(nc == 0 && cc >= 0.99, "CPU video_vae cos={cc}");
         Ok(())
     }
+
 }
