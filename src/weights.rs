@@ -1561,7 +1561,7 @@ impl QLinear {
                 let y = self.apply_mmq(x, raw, chunk)?;
                 crate::ops::swiglu(&y)
             }
-            Prepared::Int8(raw) if self.loras.is_empty() => {
+            Prepared::Int8(raw) if self.interleaved && self.loras.is_empty() => {
                 let k = x.dim(D::Minus1)?;
                 let rows = x.elem_count() / k;
                 let x2 = x.reshape((rows, k))?;
