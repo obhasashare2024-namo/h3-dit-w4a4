@@ -442,7 +442,12 @@ impl LtxCrossAttention {
         let can_pq = crate::kernels::can_use_prequant_i8(x.device()) && crate::weights::int8_enabled();
         let make_pq = |lin: &QLinear, t2d: &Tensor| -> Option<(crate::kernels::PrequantI8, Option<usize>)> {
             if !can_pq || !lin.loras.is_empty() { return None; }
-            if let crate::weights::QFormat::Int8 { convrot } = lin.fmt {
+            let convrot_opt = match lin.fmt {
+                crate::weights::QFormat::Int8 { convrot } => Some(convrot),
+                crate::weights::QFormat::AmpereW4A4Preswizzled { convrot, .. } if crate::weights::w4a4_sm61_experimental() => Some(convrot),
+                _ => None,
+            };
+            if let Some(convrot) = convrot_opt {
                 let k_in = t2d.dim(1).ok()?;
                 let fuse = convrot.map(|g| crate::kernels::can_fuse_rotation_dev(t2d.device(), k_in, g)).unwrap_or(false);
                 if (convrot.is_none() || fuse) && k_in % 4 == 0 && lin.out_features % 4 == 0 {
@@ -456,7 +461,9 @@ impl LtxCrossAttention {
         let pq_x = make_pq(&self.to_q, &x2d);
         let fwd_maybe_pq = |lin: &QLinear, t3d: &Tensor, t2d: &Tensor, pq_opt: Option<&(crate::kernels::PrequantI8, Option<usize>)>, raw_opt: Option<&crate::weights::Raw>| -> Result<Tensor> {
             if let Some((pq, rot_g)) = pq_opt {
-                if lin.loras.is_empty() && matches!(lin.fmt, crate::weights::QFormat::Int8 { convrot } if convrot == *rot_g)
+                let fmt_ok = matches!(lin.fmt, crate::weights::QFormat::Int8 { convrot } if convrot == *rot_g)
+                    || (crate::weights::w4a4_sm61_experimental() && matches!(lin.fmt, crate::weights::QFormat::AmpereW4A4Preswizzled { convrot, .. } if convrot == *rot_g));
+                if lin.loras.is_empty() && fmt_ok
                     && lin.in_features == pq.k && lin.out_features % 4 == 0
                 {
                     let owned;

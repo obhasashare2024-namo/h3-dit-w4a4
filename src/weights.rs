@@ -992,7 +992,8 @@ impl QLinear {
         let is_w4a4_preswizzled = matches!(fmt, QFormat::AmpereW4A4Preswizzled { .. });
         let is_preswizzled = matches!(fmt, QFormat::AmpereW4A4Preswizzled { .. } | QFormat::AmpereW4A8Preswizzled { .. });
         let out_features = if is_w4a4_preswizzled { wshape[0] * 8 } else { wshape[0] };
-        let weight = if matches!(place, Placement::Ram | Placement::Disk) && is_preswizzled {
+        let use_stub = is_preswizzled && (matches!(place, Placement::Disk) || (matches!(place, Placement::Ram) && crate::attn8::arch_of_device(dev).map(|(_, cc)| cc >= 80).unwrap_or(false)));
+        let weight = if use_stub {
             Held::new_offloaded_stub(file, &wname)?
         } else {
             Held::new(file, &wname, place, dev)?
@@ -1393,7 +1394,7 @@ pub fn log_int8_audit(tag: &str) {
 
 pub fn w4a4_sm61_experimental() -> bool {
     static EXP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *EXP.get_or_init(|| std::env::var("H3_W4A4_SM61_EXPERIMENTAL").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false))
+    *EXP.get_or_init(|| std::env::var("H3_W4A4_SM61_EXPERIMENTAL").map(|v| v != "0" && !v.eq_ignore_ascii_case("false")).unwrap_or(true))
 }
 
 pub fn int8_strict_audit() -> bool {
@@ -1463,7 +1464,7 @@ impl QLinear {
             QFormat::AmpereW4A4Preswizzled { .. } if dev.is_cuda() && is_ampere => Prepared::W4A4(raw),
             QFormat::AmpereW4A4Preswizzled { .. } if dev.is_cuda() && !is_ampere && w4a4_sm61_experimental() => {
                 let s_grp = self.scale.as_ref().unwrap().get(dev)?;
-                let (w_i8, row_scale) = kernels::unswizzle_ampere_w4a4_to_i8(&raw.w, &s_grp, self.out_features, self.in_features)?;
+                let (w_i8, row_scale) = kernels::unswizzle_ampere_w4a4_to_i8_into(&raw.w, &s_grp, self.out_features, self.in_features)?;
                 Prepared::Int8(Raw { w: w_i8, bs: Some(row_scale) })
             }
             QFormat::AmpereW4A8Preswizzled { .. } if dev.is_cuda() && is_ampere => Prepared::Int8(raw),
@@ -1505,13 +1506,25 @@ impl QLinear {
     pub fn forward_raw_prequant(&self, x: &Tensor, pq: Option<&crate::kernels::PrequantI8>, raw: &Raw, chunk: usize) -> Result<Tensor> {
         if let Some(pq) = pq {
             if self.loras.is_empty() && kernels::can_use_prequant_i8(x.device()) && int8_enabled() {
-                if let QFormat::Int8 { convrot } = self.fmt {
-                    let fuse = convrot.map(|g| kernels::can_fuse_rotation_dev(x.device(), pq.k, g)).unwrap_or(false);
-                    if (convrot.is_none() || fuse) && pq.rotate == fuse && x.dims2().map(|(m, k)| m == pq.m && k == pq.k).unwrap_or(false) {
-                        let scale = match &raw.bs { Some(s) => s.clone(), None => self.scale.as_ref().unwrap().get(x.device())? };
-                        AUDIT_DP4A_PQ_CALLS.fetch_add(1, Ordering::Relaxed);
-                        return Ok(kernels::int8_linear_prequant(pq, &raw.w, &scale, self.bias.as_ref(), x.dtype())?);
+                match self.fmt {
+                    QFormat::Int8 { convrot } => {
+                        let fuse = convrot.map(|g| kernels::can_fuse_rotation_dev(x.device(), pq.k, g)).unwrap_or(false);
+                        if (convrot.is_none() || fuse) && pq.rotate == fuse && x.dims2().map(|(m, k)| m == pq.m && k == pq.k).unwrap_or(false) {
+                            let scale = match &raw.bs { Some(s) => s.clone(), None => self.scale.as_ref().unwrap().get(x.device())? };
+                            AUDIT_DP4A_PQ_CALLS.fetch_add(1, Ordering::Relaxed);
+                            return Ok(kernels::int8_linear_prequant(pq, &raw.w, &scale, self.bias.as_ref(), x.dtype())?);
+                        }
                     }
+                    QFormat::AmpereW4A4Preswizzled { convrot, .. } if w4a4_sm61_experimental() && crate::attn8::arch_of_device(x.device()).map(|(_, cc)| cc < 80).unwrap_or(false) => {
+                        let fuse = convrot.map(|g| kernels::can_fuse_rotation_dev(x.device(), pq.k, g)).unwrap_or(false);
+                        if (convrot.is_none() || fuse) && pq.rotate == fuse && x.dims2().map(|(m, k)| m == pq.m && k == pq.k).unwrap_or(false) {
+                            let s_grp = self.scale.as_ref().unwrap().get(x.device())?;
+                            let (w_i8, row_scale) = kernels::unswizzle_ampere_w4a4_to_i8_into(&raw.w, &s_grp, self.out_features, self.in_features)?;
+                            AUDIT_DP4A_PQ_CALLS.fetch_add(1, Ordering::Relaxed);
+                            return Ok(kernels::int8_linear_prequant(pq, &w_i8, &row_scale, self.bias.as_ref(), x.dtype())?);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1577,9 +1590,9 @@ impl QLinear {
         let rows = x.elem_count() / k;
         let x2 = x.reshape((rows, k))?;
         // the warp-level rotation is fused into the quantizer (group 256, K <= 56 groups)
-        let fused_rot = matches!(self.fmt, QFormat::Int8 { convrot: Some(256) } | QFormat::AsymW4A8 { convrot: Some(256), .. } | QFormat::SymW4A4 { convrot: Some(256), .. } | QFormat::AmpereW4A8Preswizzled { convrot: Some(256), .. }) && k / 256 <= 56 && std::env::var("H3_ROT").map(|v| v != "gemm").unwrap_or(true);
+        let fused_rot = matches!(self.fmt, QFormat::Int8 { convrot: Some(256) } | QFormat::AsymW4A8 { convrot: Some(256), .. } | QFormat::SymW4A4 { convrot: Some(256), .. } | QFormat::AmpereW4A4Preswizzled { convrot: Some(256), .. } | QFormat::AmpereW4A8Preswizzled { convrot: Some(256), .. }) && k / 256 <= 56 && std::env::var("H3_ROT").map(|v| v != "gemm").unwrap_or(true);
         let xr = match self.fmt {
-            QFormat::Int8 { convrot: Some(g) } | QFormat::AsymW4A8 { convrot: Some(g), .. } | QFormat::SymW4A4 { convrot: Some(g), .. } | QFormat::AmpereW4A8Preswizzled { convrot: Some(g), .. } if !fused_rot => crate::dit::prof::time("  rotate", x.device(), || rotate_activation(&x2, g))?,
+            QFormat::Int8 { convrot: Some(g) } | QFormat::AsymW4A8 { convrot: Some(g), .. } | QFormat::SymW4A4 { convrot: Some(g), .. } | QFormat::AmpereW4A4Preswizzled { convrot: Some(g), .. } | QFormat::AmpereW4A8Preswizzled { convrot: Some(g), .. } if !fused_rot => crate::dit::prof::time("  rotate", x.device(), || rotate_activation(&x2, g))?,
             _ => x2,
         };
         let scale = match &raw.bs { Some(s) => s.clone(), None => self.scale.as_ref().unwrap().get(x.device())? };
@@ -1736,7 +1749,7 @@ impl QLinear {
         let k = *dims.last().unwrap();
         let rows = x.elem_count() / k;
         let x2 = x.reshape((rows, k))?;
-        let scale = self.scale.as_ref().unwrap().get(x.device())?;
+        let scale = match &raw.bs { Some(s) => s.clone(), None => self.scale.as_ref().unwrap().get(x.device())? };
         // the int32 accumulator is rows x out: keep it near 1 GB
         let chunk = chunk.min((1usize << 28) / self.out_features.max(1)).max(1);
         let mut outs = vec![];
@@ -1745,9 +1758,9 @@ impl QLinear {
             let n = chunk.min(rows - start);
             let xc = x2.narrow(0, start, n)?;
             let dev = x.device();
-            let fuse = matches!(self.fmt, QFormat::Int8 { convrot: Some(g) } | QFormat::AsymW4A8 { convrot: Some(g), .. } | QFormat::SymW4A4 { convrot: Some(g), .. } | QFormat::AmpereW4A8Preswizzled { convrot: Some(g), .. } if kernels::can_fuse_rotation_dev(dev, k, g));
+            let fuse = matches!(self.fmt, QFormat::Int8 { convrot: Some(g) } | QFormat::AsymW4A8 { convrot: Some(g), .. } | QFormat::SymW4A4 { convrot: Some(g), .. } | QFormat::AmpereW4A4Preswizzled { convrot: Some(g), .. } | QFormat::AmpereW4A8Preswizzled { convrot: Some(g), .. } if kernels::can_fuse_rotation_dev(dev, k, g));
             let xr = crate::dit::prof::time("  rotate", dev, || match self.fmt {
-                QFormat::Int8 { convrot: Some(g) } | QFormat::AsymW4A8 { convrot: Some(g), .. } | QFormat::AmpereW4A8Preswizzled { convrot: Some(g), .. } if !fuse => rotate_activation(&xc, g),
+                QFormat::Int8 { convrot: Some(g) } | QFormat::AsymW4A8 { convrot: Some(g), .. } | QFormat::AmpereW4A4Preswizzled { convrot: Some(g), .. } | QFormat::AmpereW4A8Preswizzled { convrot: Some(g), .. } if !fuse => rotate_activation(&xc, g),
                 _ => Ok(xc.clone()),
             })?;
             AUDIT_DP4A_CALLS.fetch_add(1, Ordering::Relaxed);

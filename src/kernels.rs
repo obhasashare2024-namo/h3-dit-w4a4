@@ -4353,6 +4353,82 @@ impl CustomOp2 for DequantSymW4A4 {
 }
 
 
+
+pub struct UnswizzleScratch {
+    pub i8_buf: Tensor,
+    pub sc_buf: Tensor,
+    pub cap_nk: usize,
+    pub cap_n: usize,
+}
+
+pub fn unswizzle_ampere_w4a4_to_i8_into(
+    b_preswizzled: &Tensor,
+    s_grp: &Tensor,
+    n: usize,
+    k: usize,
+) -> Result<(Tensor, Tensor)> {
+    use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+    use std::sync::{Mutex, OnceLock};
+    if n % 8 != 0 || k % 256 != 0 {
+        candle_core::bail!("unswizzle_ampere_w4a4_to_i8_into requires N%8==0 and K%256==0, got N={n}, K={k}");
+    }
+    static SCRATCH: OnceLock<Mutex<Option<UnswizzleScratch>>> = OnceLock::new();
+    let lock = SCRATCH.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let need_nk = n * k;
+    let need_n = n;
+    let realloc = match guard.as_ref() {
+        Some(sc) => sc.cap_nk < need_nk || sc.cap_n < need_n || !sc.i8_buf.device().same_device(b_preswizzled.device()),
+        None => true,
+    };
+    if realloc {
+        let cap_nk = need_nk; // grow-on-demand to avoid wasting 90+ MiB VRAM on smaller models (e.g. LTX-2.5 1080p)
+        let cap_n = need_n;
+        *guard = Some(UnswizzleScratch {
+            i8_buf: Tensor::zeros((cap_nk,), DType::U8, b_preswizzled.device())?,
+            sc_buf: Tensor::zeros((cap_n,), DType::F32, b_preswizzled.device())?,
+            cap_nk,
+            cap_n,
+        });
+    }
+    let sc = guard.as_ref().unwrap();
+    let t_i8 = sc.i8_buf.narrow(0, 0, need_nk)?.reshape((n, k))?;
+    let t_sc = sc.sc_buf.narrow(0, 0, need_n)?.reshape((n, 1))?;
+
+    let bp = b_preswizzled.contiguous()?;
+    let sg = s_grp.to_dtype(DType::F16)?.contiguous()?;
+    let dev = match bp.device() {
+        candle_core::Device::Cuda(c) => c.clone(),
+        _ => candle_core::bail!("unswizzle_ampere_w4a4_to_i8_into: CUDA only"),
+    };
+    let func = dev.get_or_load_custom_func("unswizzle_ampere_w4a4_to_i8", MODULE, ptx_for(&dev)?)?;
+    {
+        let (bs, bl) = bp.storage_and_layout();
+        let bptr = match &*bs { Storage::Cuda(c) => dev_ptr(c, bl)?, _ => unreachable!() };
+        let (ss, sl) = sg.storage_and_layout();
+        let sptr = match &*ss { Storage::Cuda(c) => dev_ptr(c, sl)?, _ => unreachable!() };
+        let (os, ol) = t_i8.storage_and_layout();
+        let optr = match &*os { Storage::Cuda(c) => dev_ptr(c, ol)?, _ => unreachable!() };
+        let (scs, scl) = t_sc.storage_and_layout();
+        let scptr = match &*scs { Storage::Cuda(c) => dev_ptr(c, scl)?, _ => unreachable!() };
+        let n_i32 = n as i32;
+        let k_i32 = k as i32;
+        let cfg = LaunchConfig { grid_dim: (n as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        unsafe {
+            let stream = dev.cuda_stream();
+            let mut b = stream.launch_builder(&func);
+            b.arg(&bptr);
+            b.arg(&sptr);
+            b.arg(&optr);
+            b.arg(&scptr);
+            b.arg(&n_i32);
+            b.arg(&k_i32);
+            b.launch(cfg).map_err(|e| candle_core::Error::Msg(format!("unswizzle_ampere_w4a4_to_i8_into: {e:?}")))?;
+        }
+    }
+    Ok((t_i8, t_sc))
+}
+
 pub fn unswizzle_ampere_w4a4_to_i8(b_preswizzled: &Tensor, s_grp: &Tensor, n: usize, k: usize) -> Result<(Tensor, Tensor)> {
     use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
     if n % 8 != 0 || k % 256 != 0 {
