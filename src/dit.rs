@@ -2003,17 +2003,28 @@ impl Dit {
                 let mc = if s > 80000 { 1024 } else { self.mem.mlp_chunk.max(4096) };
                 match (&b.fc1, &b.fc2, &raws) {
                     (LinProj::Single(fc1), LinProj::Single(fc2), Some([_, _, r_fc1, r_fc2])) => {
-                        let w1 = prof::time("dequant", dev, || fc1.prepare(r_fc1.clone(), dev, self.dtype))?;
-                        let w2 = prof::time("dequant", dev, || fc2.prepare(r_fc2.clone(), dev, self.dtype))?;
+                        let w4_sm61 = !crate::attn8::available_arch(dev) && matches!(fc1.fmt, crate::weights::QFormat::AmpereW4A4Preswizzled { .. });
+                        let w1_cached = if !w4_sm61 { Some(prof::time("dequant", dev, || fc1.prepare(r_fc1.clone(), dev, self.dtype))?) } else { None };
+                        let w2_cached = if !w4_sm61 { Some(prof::time("dequant", dev, || fc2.prepare(r_fc2.clone(), dev, self.dtype))?) } else { None };
                         let mut st = 0;
                         while st < s {
                             let n = mc.min(s - st);
                             let chunk_x = x.narrow(0, st, n)?;
                             let chunk_idx = cx.idx.narrow(0, st, n)?;
                             let chunk_n2 = kernels::rms_modulate(&chunk_x, &b.norm2, self.cfg.eps, &scale_mlp, &shift_mlp, &chunk_idx)?;
-                            let hc = fc1.run_swiglu(&chunk_n2, &w1, usize::MAX)?;
+                            let hc = if let Some(ref w1) = w1_cached {
+                                fc1.run_swiglu(&chunk_n2, w1, usize::MAX)?
+                            } else {
+                                let w1 = prof::time("dequant", dev, || fc1.prepare(r_fc1.clone(), dev, self.dtype))?;
+                                fc1.run_swiglu(&chunk_n2, &w1, usize::MAX)?
+                            };
                             drop(chunk_n2);
-                            let out_chunk = fc2.run(&hc, &w2, usize::MAX)?;
+                            let out_chunk = if let Some(ref w2) = w2_cached {
+                                fc2.run(&hc, w2, usize::MAX)?
+                            } else {
+                                let w2 = prof::time("dequant", dev, || fc2.prepare(r_fc2.clone(), dev, self.dtype))?;
+                                fc2.run(&hc, &w2, usize::MAX)?
+                            };
                             drop(hc);
                             kernels::gate_add_inplace(&chunk_x, &out_chunk, &gate_mlp, &chunk_idx)?;
                             drop(out_chunk);
@@ -2023,17 +2034,28 @@ impl Dit {
                     (LinProj::Single(fc1), LinProj::Single(fc2), None) => {
                         let r_fc1 = fc1.fetch(dev)?;
                         let r_fc2 = fc2.fetch(dev)?;
-                        let w1 = prof::time("dequant", dev, || fc1.prepare(r_fc1, dev, self.dtype))?;
-                        let w2 = prof::time("dequant", dev, || fc2.prepare(r_fc2, dev, self.dtype))?;
+                        let w4_sm61 = !crate::attn8::available_arch(dev) && matches!(fc1.fmt, crate::weights::QFormat::AmpereW4A4Preswizzled { .. });
+                        let w1_cached = if !w4_sm61 { Some(prof::time("dequant", dev, || fc1.prepare(r_fc1.clone(), dev, self.dtype))?) } else { None };
+                        let w2_cached = if !w4_sm61 { Some(prof::time("dequant", dev, || fc2.prepare(r_fc2.clone(), dev, self.dtype))?) } else { None };
                         let mut st = 0;
                         while st < s {
                             let n = mc.min(s - st);
                             let chunk_x = x.narrow(0, st, n)?;
                             let chunk_idx = cx.idx.narrow(0, st, n)?;
                             let chunk_n2 = kernels::rms_modulate(&chunk_x, &b.norm2, self.cfg.eps, &scale_mlp, &shift_mlp, &chunk_idx)?;
-                            let hc = fc1.run_swiglu(&chunk_n2, &w1, usize::MAX)?;
+                            let hc = if let Some(ref w1) = w1_cached {
+                                fc1.run_swiglu(&chunk_n2, w1, usize::MAX)?
+                            } else {
+                                let w1 = prof::time("dequant", dev, || fc1.prepare(r_fc1.clone(), dev, self.dtype))?;
+                                fc1.run_swiglu(&chunk_n2, &w1, usize::MAX)?
+                            };
                             drop(chunk_n2);
-                            let out_chunk = fc2.run(&hc, &w2, usize::MAX)?;
+                            let out_chunk = if let Some(ref w2) = w2_cached {
+                                fc2.run(&hc, w2, usize::MAX)?
+                            } else {
+                                let w2 = prof::time("dequant", dev, || fc2.prepare(r_fc2.clone(), dev, self.dtype))?;
+                                fc2.run(&hc, &w2, usize::MAX)?
+                            };
                             drop(hc);
                             kernels::gate_add_inplace(&chunk_x, &out_chunk, &gate_mlp, &chunk_idx)?;
                             drop(out_chunk);

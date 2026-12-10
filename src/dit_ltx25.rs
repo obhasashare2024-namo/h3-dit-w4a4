@@ -556,6 +556,21 @@ impl LtxFeedForward {
         self.forward_raws(x, None, chunk)
     }
     fn forward_raws(&self, x: &Tensor, raws: Option<&FfRaws>, chunk: usize) -> Result<Tensor> {
+        let dims = x.dims();
+        let t = if dims.len() == 3 { dims[1] } else { 0 };
+        let c = if t > 10_000 { chunk.min(2048) } else { chunk };
+        if dims.len() == 3 && c > 0 && t > c {
+            let mut outs = Vec::with_capacity((t + c - 1) / c);
+            let mut start = 0;
+            while start < t {
+                let n = c.min(t - start);
+                let xc = x.narrow(1, start, n)?;
+                let h = ops::gelu_tanh(&fwd_linear_raw(&self.net0, &xc, raws.map(|r| &r.net0), n)?)?;
+                outs.push(fwd_linear_raw(&self.net2, &h, raws.map(|r| &r.net2), n)?);
+                start += n;
+            }
+            return Ok(Tensor::cat(&outs, 1)?);
+        }
         let h = ops::gelu_tanh(&fwd_linear_raw(&self.net0, x, raws.map(|r| &r.net0), chunk)?)?;
         fwd_linear_raw(&self.net2, &h, raws.map(|r| &r.net2), chunk)
     }
@@ -1403,18 +1418,25 @@ impl Ltx25Dit {
         // 5. 48 AV-Transformer blocks
         let t_step0 = std::time::Instant::now();
         let mut step_prof = if ltx25_profile_enabled() { Some(Ltx25StepProf::default()) } else { None };
-        let mut cur_raws = if !self.blocks.is_empty() && self.dev.is_cuda() {
+        let use_prefetch = vx.dim(1)? <= 10_000;
+        let mut cur_raws = if use_prefetch && !self.blocks.is_empty() && self.dev.is_cuda() {
             Some(AvBlockRaws::fetch(&self.blocks[0], &self.dev, t_a > 0)?)
         } else {
             None
         };
         for (bi, blk) in self.blocks.iter().enumerate() {
-            let next_raws = if bi + 1 < self.blocks.len() && self.dev.is_cuda() {
+            let next_raws = if use_prefetch && bi + 1 < self.blocks.len() && self.dev.is_cuda() {
                 Some(AvBlockRaws::fetch(&self.blocks[bi + 1], &self.dev, t_a > 0)?)
             } else {
                 None
             };
-            let blk_raws = cur_raws.take();
+            let blk_raws = if use_prefetch {
+                cur_raws.take()
+            } else if self.dev.is_cuda() {
+                Some(AvBlockRaws::fetch(&self.blocks[bi], &self.dev, t_a > 0)?)
+            } else {
+                None
+            };
             (vx, ax) = blk.forward(
                 vx,
                 ax,
