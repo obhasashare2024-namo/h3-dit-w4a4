@@ -1272,7 +1272,12 @@ impl Dit {
         let (hg, w) = (h / groups, h / groups * d);
         let s = n1.dim(0)?;
         let n1_pq = if qkv.loras.is_empty() && crate::kernels::can_use_prequant_i8(&self.dev) && crate::weights::int8_enabled() {
-            if let crate::weights::QFormat::Int8 { convrot } = qkv.fmt {
+            let convrot_opt = match qkv.fmt {
+                crate::weights::QFormat::Int8 { convrot } => Some(convrot),
+                crate::weights::QFormat::AmpereW4A4Preswizzled { convrot, .. } if crate::weights::w4a4_sm61_experimental() => Some(convrot),
+                _ => None,
+            };
+            if let Some(convrot) = convrot_opt {
                 let k_in = n1.dim(1)?;
                 let fuse = convrot.map(|g| crate::kernels::can_fuse_rotation_dev_opt(&self.dev, k_in, g, self.mem.runtime_opts.fused_rot)).unwrap_or(false);
                 let (free_vram_pq, _) = crate::config::vram_info().unwrap_or((0, 0));
@@ -1288,7 +1293,7 @@ impl Dit {
         let (free_vram_att, _) = crate::config::vram_info().unwrap_or((0, 0));
         let att_bytes_calc = s * inner * self.dtype.size_in_bytes();
         let force_gpu_att = self.mem.runtime_opts.force_gpu_att.unwrap_or_else(|| std::env::var("H3_FORCE_GPU_ATT").map(|v| v == "1" || v == "true").unwrap_or(false));
-        let offload_att = !force_gpu_att && (s > 140000 || (s > 30000 && free_vram_att < att_bytes_calc + 1_000_000_000));
+        let offload_att = !force_gpu_att && (s > 140000 || (s > 30000 && free_vram_att < att_bytes_calc + 2_400_000_000));
         println!("[attend_grouped_qkv] start: s={}, groups={}, w={}, offload_att={}", s, groups, w, offload_att);
         let pinned_att = if offload_att {
             println!("[attend_grouped_qkv] Using Phase 3.2b-lite Pinned Host Attention Buffer (Zero CPU Cat)");
@@ -2664,6 +2669,10 @@ impl Dit {
             None => audio,
         };
         let _ = run.audio_t;
+        if vb - va > 30000 {
+            let _ = self.dev.synchronize();
+            crate::kernels::trim_pool();
+        }
         Ok((video.neg()?, audio.neg()?))
     }
 }
