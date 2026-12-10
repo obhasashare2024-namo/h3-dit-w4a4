@@ -264,14 +264,14 @@ impl H3VideoVae {
         let mut xs: Vec<Tensor> = (0..n.div_ceil(sb)).map(|k| x.narrow(0, k * sb, sb.min(n - k * sb))).collect::<candle_core::Result<_>>()?;
         let tables: Vec<Tensor> = xs.iter().map(|xb| rope.repeat((1, xb.dim(0).unwrap(), 1))).collect::<candle_core::Result<_>>()?;
         for blk in &dec.blocks {
-            let wqkv = blk.qkv.dequant(&self.dev, dt)?;
-            let wout = blk.out.dequant(&self.dev, dt)?;
-            let w1 = blk.w1.dequant(&self.dev, dt)?;
-            let w2 = blk.w2.dequant(&self.dev, dt)?;
+            let pqkv = blk.qkv.prepare(blk.qkv.fetch(&self.dev)?, &self.dev, dt)?;
+            let pout = blk.out.prepare(blk.out.fetch(&self.dev)?, &self.dev, dt)?;
+            let pw1 = blk.w1.prepare(blk.w1.fetch(&self.dev)?, &self.dev, dt)?;
+            let pw2 = blk.w2.prepare(blk.w2.fetch(&self.dev)?, &self.dev, dt)?;
             for (xb, tab) in xs.iter_mut().zip(&tables) {
                 let b = xb.dim(0)?;
                 let flat = xb.reshape((b * s, dim))?;
-                let qkv = blk.qkv.apply(&ops::rms_norm(&flat, Some(&blk.norm1), 1e-5)?, &wqkv, usize::MAX)?;
+                let qkv = blk.qkv.run(&ops::rms_norm(&flat, Some(&blk.norm1), 1e-5)?, &pqkv, usize::MAX)?;
                 let (heads, hd) = (32usize, 64usize);
                 let norm = Some((None, 1e-5f32));
                 let q = kernels::qk_norm_rope_strided(&qkv, 0, 3 * hd, heads, hd, norm, Some(tab), 48, dt)?;
@@ -280,10 +280,10 @@ impl H3VideoVae {
                 let r = |t: Tensor| t.reshape((b, s, heads, hd));
                 let o = ops::attention(&r(q)?, &r(k)?, &r(v)?, false)?.reshape((b * s, dim))?;
                 let o = nan_to_num(&o)?;
-                let o = blk.out.apply(&o, &wout, usize::MAX)?;
+                let o = blk.out.run(&o, &pout, usize::MAX)?;
                 let flat = (flat + o.broadcast_mul(&blk.scale1)?)?;
-                let hdn = blk.w1.apply(&ops::rms_norm(&flat, Some(&blk.norm2), 1e-5)?, &w1, usize::MAX)?;
-                let ff = blk.w2.apply(&ops::swiglu(&hdn)?, &w2, usize::MAX)?;
+                let hdn = blk.w1.run(&ops::rms_norm(&flat, Some(&blk.norm2), 1e-5)?, &pw1, usize::MAX)?;
+                let ff = blk.w2.run(&ops::swiglu(&hdn)?, &pw2, usize::MAX)?;
                 *xb = (flat + ff.broadcast_mul(&blk.scale2)?)?.reshape((b, s, dim))?;
             }
         }

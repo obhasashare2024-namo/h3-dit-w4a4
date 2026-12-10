@@ -1081,7 +1081,7 @@ impl QLinear {
             QFormat::GgufQuant { gtype } => { AUDIT_DEQ_OTHER_CALLS.fetch_add(1, Ordering::Relaxed);
                 kernels::dequant_gguf(w, *gtype, self.out_features, self.in_features, dtype)?
             }
-            QFormat::Int8 { .. } => { AUDIT_DEQ_I8_CALLS.fetch_add(1, Ordering::Relaxed); AUDIT_DEQ_I8_BYTES.fetch_add((w.elem_count() * 4) as u64, Ordering::Relaxed); if int8_strict_audit() && dtype != DType::F16 { bail!("[H3_INT8_STRICT] QFormat::Int8 entered dequant_raw (K={}, N={}, dtype={dtype:?})", self.in_features, self.out_features); } kernels::dequant_i8(w, &self.scale.as_ref().unwrap().get(dev)?, dtype)? }
+            QFormat::Int8 { .. } => { AUDIT_DEQ_I8_CALLS.fetch_add(1, Ordering::Relaxed); AUDIT_DEQ_I8_BYTES.fetch_add((w.elem_count() * 4) as u64, Ordering::Relaxed); if int8_strict_audit() && dev.is_cuda() { bail!("[H3_INT8_STRICT] QFormat::Int8 entered dequant_raw (K={}, N={}, dtype={dtype:?})", self.in_features, self.out_features); } kernels::dequant_i8(w, &self.scale.as_ref().unwrap().get(dev)?, dtype)? }
             QFormat::Nvfp4 => kernels::dequant_nvfp4(w, raw.bs.as_ref().unwrap(), &self.scale.as_ref().unwrap().get(dev)?, dtype)?,
             QFormat::AsymW4A8 { codebook, .. } => {
                 let cb = codebook.get(dev)?;
@@ -1439,8 +1439,9 @@ impl QLinear {
         }
         let arch_cc = crate::attn8::arch_of_device(dev).map(|(_, cc)| cc).unwrap_or(0);
         let is_ampere = arch_cc >= 80;
+        let allow_f16_dp4a = std::env::var("H3_VAE_F16_DP4A").map(|v| v != "0").unwrap_or(true);
         let is_dp4a_int8 = (61..80).contains(&arch_cc)
-            && dtype == DType::F32
+            && (dtype == DType::F32 || (allow_f16_dp4a && dtype == DType::F16))
             && self.in_features % 4 == 0
             && self.out_features % 4 == 0;
         if !is_ampere && dev.is_cuda() {
@@ -1751,7 +1752,7 @@ impl QLinear {
         let x2 = x.reshape((rows, k))?;
         let scale = match &raw.bs { Some(s) => s.clone(), None => self.scale.as_ref().unwrap().get(x.device())? };
         // the int32 accumulator is rows x out: keep it near 1 GB
-        let chunk = chunk.min((1usize << 28) / self.out_features.max(1)).max(1);
+        let chunk = chunk.min((1usize << 28) / self.out_features.max(1)).min(65535).max(1);
         let mut outs = vec![];
         let mut start = 0;
         while start < rows {
