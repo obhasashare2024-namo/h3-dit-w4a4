@@ -1077,10 +1077,10 @@ impl QLinear {
         let w = &raw.w;
         Ok(match &self.fmt {
             QFormat::Dense => w.to_dtype(dtype)?,
-            QFormat::GgufQuant { gtype } => {
+            QFormat::GgufQuant { gtype } => { AUDIT_DEQ_OTHER_CALLS.fetch_add(1, Ordering::Relaxed);
                 kernels::dequant_gguf(w, *gtype, self.out_features, self.in_features, dtype)?
             }
-            QFormat::Int8 { .. } => kernels::dequant_i8(w, &self.scale.as_ref().unwrap().get(dev)?, dtype)?,
+            QFormat::Int8 { .. } => { AUDIT_DEQ_I8_CALLS.fetch_add(1, Ordering::Relaxed); AUDIT_DEQ_I8_BYTES.fetch_add((w.elem_count() * 4) as u64, Ordering::Relaxed); if int8_strict_audit() { bail!("[H3_INT8_STRICT] QFormat::Int8 entered dequant_raw (K={}, N={}, dtype={dtype:?})", self.in_features, self.out_features); } kernels::dequant_i8(w, &self.scale.as_ref().unwrap().get(dev)?, dtype)? }
             QFormat::Nvfp4 => kernels::dequant_nvfp4(w, raw.bs.as_ref().unwrap(), &self.scale.as_ref().unwrap().get(dev)?, dtype)?,
             QFormat::AsymW4A8 { codebook, .. } => {
                 let cb = codebook.get(dev)?;
@@ -1126,7 +1126,7 @@ impl QLinear {
         if x.device().is_metal() && matches!(self.fmt, QFormat::Int8 { .. }) && self.in_features % 64 == 0 {
             return self.forward_raw(x, &self.fetch(x.device())?, chunk);
         }
-        if x.device().is_cuda() && matches!(self.fmt, QFormat::AmpereW4A4Preswizzled { .. } | QFormat::AmpereW4A8Preswizzled { .. } | QFormat::GgufQuant { .. }) {
+        if x.device().is_cuda() && matches!(self.fmt, QFormat::AmpereW4A4Preswizzled { .. } | QFormat::AmpereW4A8Preswizzled { .. } | QFormat::GgufQuant { .. } | QFormat::Int8 { .. }) {
             return self.forward_raw(x, &self.fetch(x.device())?, chunk);
         }
         let w = self.dequant(x.device(), x.dtype())?;
@@ -1365,6 +1365,39 @@ pub fn swiglu_interleaved(x: &Tensor) -> Result<Tensor> {
 }
 
 /// int8 weights run on int8 tensor cores (`cc >= 80`) or cuBLAS `__dp4a` (`cc 61..79`) unless `H3_INT8=0`.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+static AUDIT_DP4A_CALLS: AtomicU64 = AtomicU64::new(0);
+static AUDIT_DP4A_PQ_CALLS: AtomicU64 = AtomicU64::new(0);
+static AUDIT_DEQ_I8_CALLS: AtomicU64 = AtomicU64::new(0);
+static AUDIT_DEQ_I8_BYTES: AtomicU64 = AtomicU64::new(0);
+static AUDIT_DEQ_OTHER_CALLS: AtomicU64 = AtomicU64::new(0);
+
+pub fn reset_int8_audit() {
+    AUDIT_DP4A_CALLS.store(0, Ordering::Relaxed);
+    AUDIT_DP4A_PQ_CALLS.store(0, Ordering::Relaxed);
+    AUDIT_DEQ_I8_CALLS.store(0, Ordering::Relaxed);
+    AUDIT_DEQ_I8_BYTES.store(0, Ordering::Relaxed);
+    AUDIT_DEQ_OTHER_CALLS.store(0, Ordering::Relaxed);
+}
+
+pub fn log_int8_audit(tag: &str) {
+    let dp4a = AUDIT_DP4A_CALLS.load(Ordering::Relaxed);
+    let pq = AUDIT_DP4A_PQ_CALLS.load(Ordering::Relaxed);
+    let deq_i8 = AUDIT_DEQ_I8_CALLS.load(Ordering::Relaxed);
+    let deq_b = AUDIT_DEQ_I8_BYTES.load(Ordering::Relaxed);
+    let deq_o = AUDIT_DEQ_OTHER_CALLS.load(Ordering::Relaxed);
+    eprintln!("[INT8_PATH:{tag}] dp4a_calls={dp4a} prequant_calls={pq} deq_i8_calls={deq_i8} deq_i8_bytes={deq_b} deq_other_calls={deq_o}");
+}
+
+pub fn int8_strict_audit() -> bool {
+    static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STRICT.get_or_init(|| {
+        if !int8_enabled() { return false; }
+        std::env::var("H3_INT8_STRICT").map(|v| v != "0").unwrap_or(true)
+    })
+}
+
 pub fn int8_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("H3_INT8").map(|v| v != "0").unwrap_or(true))
@@ -1465,6 +1498,7 @@ impl QLinear {
                     let fuse = convrot.map(|g| kernels::can_fuse_rotation_dev(x.device(), pq.k, g)).unwrap_or(false);
                     if (convrot.is_none() || fuse) && pq.rotate == fuse && x.dims2().map(|(m, k)| m == pq.m && k == pq.k).unwrap_or(false) {
                         let scale = self.scale.as_ref().unwrap().get(x.device())?;
+                        AUDIT_DP4A_PQ_CALLS.fetch_add(1, Ordering::Relaxed);
                         return Ok(kernels::int8_linear_prequant(pq, &raw.w, &scale, self.bias.as_ref(), x.dtype())?);
                     }
                 }
@@ -1705,6 +1739,7 @@ impl QLinear {
                 QFormat::Int8 { convrot: Some(g) } | QFormat::AsymW4A8 { convrot: Some(g), .. } | QFormat::AmpereW4A8Preswizzled { convrot: Some(g), .. } if !fuse => rotate_activation(&xc, g),
                 _ => Ok(xc.clone()),
             })?;
+            AUDIT_DP4A_CALLS.fetch_add(1, Ordering::Relaxed);
             let mut y = crate::dit::prof::time("  int8 gemm", dev, || kernels::int8_linear_ex(&xr, &raw.w, &scale, self.bias.as_ref(), x.dtype(), false, fuse))?;
             for l in &self.loras {
                 let d = xc.matmul(&l.a.to_dtype(x.dtype())?.t()?)?.matmul(&l.b.to_dtype(x.dtype())?.t()?)?;

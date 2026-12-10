@@ -600,6 +600,7 @@ fn worker_loop(
         let target_path = job.resolved_model_path;
         println!("[server_9411] Handling sample request: model={}, latent={}, out={}, steps={}", target_name, req.latent_path, req.output_path, req.steps);
 
+        h3_rs::weights::reset_int8_audit();
         let t_start = Instant::now();
         let res = (|| -> Result<SampleResp> {
             let need_load = cached.as_ref().map(|c| c.canon_path != target_path).unwrap_or(true);
@@ -814,6 +815,7 @@ fn worker_loop(
                 }
             }
 
+            h3_rs::weights::log_int8_audit(&model_path);
             let elapsed = t_start.elapsed().as_secs_f64();
             {
                 let mut rt = router_ctx.runtime.write().unwrap_or_else(|e| e.into_inner());
