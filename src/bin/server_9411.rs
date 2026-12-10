@@ -348,6 +348,11 @@ struct DecodeJob {
     reply: oneshot::Sender<Result<DecodeResp>>,
 }
 
+enum VaeCmd {
+    Decode(DecodeJob),
+    Unload { reply: oneshot::Sender<Result<ModelOpOk>> },
+}
+
 fn read_h3lt_tensor<R: Read>(r: &mut R, dev: &Device) -> Result<Tensor> {
     let mut hdr = [0u8; 80];
     r.read_exact(&mut hdr)?;
@@ -850,7 +855,7 @@ fn vae_worker_loop(
     default_vdev: String,
     default_adev: String,
     reserve_gb: f64,
-    rx: std_mpsc::Receiver<DecodeJob>,
+    rx: std_mpsc::Receiver<VaeCmd>,
 ) {
     println!("[server_9411/vae] VAE worker ready (default video={default_vdev}, audio={default_adev}; 0 MiB VRAM when cpu/cpu)");
     let mut cuda_dev: Option<Device> = None;
@@ -858,7 +863,22 @@ fn vae_worker_loop(
     type CacheKey = (bool, bool, String, String, PathBuf, PathBuf);
     let mut cached: Option<(CacheKey, h3_rs::pipeline::Engine)> = None;
 
-    while let Ok(job) = rx.recv() {
+    while let Ok(cmd) = rx.recv() {
+        let job = match cmd {
+            VaeCmd::Decode(j) => j,
+            VaeCmd::Unload { reply } => {
+                let t0 = Instant::now();
+                let changed = cached.take().is_some();
+                if changed {
+                    if let Some(ref d) = cuda_dev {
+                        let _ = d.synchronize();
+                    }
+                    h3_rs::kernels::trim_pool();
+                }
+                let _ = reply.send(Ok(ModelOpOk { model: None, changed, elapsed_ms: t0.elapsed().as_millis() }));
+                continue;
+            }
+        };
         let req = job.req;
         println!("[server_9411/vae] Decoding {} -> {}", req.latent_path, req.output_path);
         let t_start = Instant::now();
@@ -950,7 +970,7 @@ fn vae_worker_loop(
     }
 }
 
-async fn handle_decode(tx: std_mpsc::Sender<DecodeJob>, ctx: DitRouterCtx, body: Bytes) -> HttpResponse {
+async fn handle_decode(tx: std_mpsc::Sender<VaeCmd>, ctx: DitRouterCtx, body: Bytes) -> HttpResponse {
     let mut req: DecodeReq = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return HttpResponse::BadRequest().json(&serde_json::json!({"error": format!("Invalid JSON: {e}")})),
@@ -982,8 +1002,10 @@ async fn handle_decode(tx: std_mpsc::Sender<DecodeJob>, ctx: DitRouterCtx, body:
             if req.audio_device.is_none() { req.audio_device = p.audio_device.clone(); }
         }
     }
+    ctx.inflight_samples.fetch_add(1, Ordering::SeqCst);
+    let _inflight_guard = InflightGuard(ctx.inflight_samples.clone());
     let (reply, rx) = oneshot::channel();
-    if tx.send(DecodeJob { req, reply }).is_err() {
+    if tx.send(VaeCmd::Decode(DecodeJob { req, reply })).is_err() {
         return HttpResponse::ServiceUnavailable().json(&serde_json::json!({"error": "VAE worker stopped"}));
     }
     match rx.await {
@@ -1161,16 +1183,27 @@ async fn handle_model_load(tx: std_mpsc::Sender<DitCmd>, ctx: DitRouterCtx, body
     }
 }
 
-async fn handle_model_unload(tx: std_mpsc::Sender<DitCmd>, ctx: DitRouterCtx, body: Bytes) -> HttpResponse {
+async fn handle_model_unload(tx: std_mpsc::Sender<DitCmd>, txv: std_mpsc::Sender<VaeCmd>, ctx: DitRouterCtx, body: Bytes) -> HttpResponse {
     let Some(cfg_arc) = ctx.preset_snapshot() else {
         return json_err(ntex::http::StatusCode::NOT_FOUND, "model management requires --models-preset");
     };
     let cfg = cfg_arc.as_ref();
     let _reg_guard = ctx.registry_lock.lock().await;
     if ctx.inflight_samples.load(Ordering::SeqCst) > 0 {
-        return json_err(ntex::http::StatusCode::CONFLICT, "model has inflight /sample requests; retry unload after completion");
+        return json_err(ntex::http::StatusCode::CONFLICT, "model has inflight requests; retry unload after completion");
     }
     let op = match parse_model_op(&body) { Ok(v) => v, Err(r) => return r };
+    if ctx.is_vae {
+        let (reply, rx) = oneshot::channel();
+        if txv.send(VaeCmd::Unload { reply }).is_err() {
+            return json_err(ntex::http::StatusCode::SERVICE_UNAVAILABLE, "vae worker is not running");
+        }
+        return match rx.await {
+            Ok(Ok(ok)) => HttpResponse::Ok().json(&ok),
+            Ok(Err(e)) => json_err(ntex::http::StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+            Err(_) => json_err(ntex::http::StatusCode::INTERNAL_SERVER_ERROR, "vae worker dropped command"),
+        };
+    }
     let only_if_path = match op.model.as_deref() {
         Some(alias) => match resolve_preset_target(&ctx, cfg, Some(alias)) {
             Ok((_, path)) => Some(path),
@@ -1383,6 +1416,7 @@ async fn main() -> std::io::Result<()> {
         let txd = tx_dit_main.clone();
         let txd_l = tx_dit_main.clone();
         let txd_u = tx_dit_main.clone();
+        let txv_u = tx_vae_main.clone();
         let txv = tx_vae_main.clone();
         let m = mode_tag.clone();
         let ctx_h = router_main.clone();
@@ -1417,7 +1451,7 @@ async fn main() -> std::io::Result<()> {
             }))
             .service(web::resource("/models").route(web::get().to(move || handle_models(ctx_m.clone()))))
             .service(web::resource("/models/load").route(web::post().to(move |body: Bytes| handle_model_load(txd_l.clone(), ctx_l.clone(), body))))
-            .service(web::resource("/models/unload").route(web::post().to(move |body: Bytes| handle_model_unload(txd_u.clone(), ctx_u.clone(), body))))
+            .service(web::resource("/models/unload").route(web::post().to(move |body: Bytes| handle_model_unload(txd_u.clone(), txv_u.clone(), ctx_u.clone(), body))))
             .service(web::resource("/models/reload-presets").route(web::post().to(move |req: ntex::web::HttpRequest| handle_reload_presets(ctx_r.clone(), req))))
             .service(web::resource("/sample").route(web::post().to(move |body: Bytes| handle_sample(txd.clone(), ctx_s.clone(), body))))
             .service(web::resource("/decode").route(web::post().to(move |body: Bytes| handle_decode(txv.clone(), ctx_d.clone(), body))))
