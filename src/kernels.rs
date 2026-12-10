@@ -127,6 +127,62 @@ extern "C" __global__ void dequant_w4a8(const u8* q, const u8* s_rel, const floa
 // q: packed signed 4-bit nibbles [N, K/2] (lo nibble = even col, hi nibble = odd col)
 // scale: [N, K/256] in fp16 (u16)
 // out: [N, K] in target float dtype (0=f32, 1=f16, 2=bf16)
+
+extern "C" __global__ void unswizzle_ampere_w4a4_to_i8(
+    const int* b_preswizzled,
+    const u16* s_grp,
+    u8* out_i8,
+    float* out_row_scale,
+    int N,
+    int K
+) {
+    __shared__ float s_max_sh[256];
+    int n = blockIdx.x;
+    if (n >= N) return;
+    int tid = threadIdx.x;
+    int G = K >> 8; // K / 256
+    float local_max = 0.0f;
+    for (int g = tid; g < G; g += blockDim.x) {
+        float sg = fabsf(h2f(s_grp[(size_t)n * G + g]));
+        if (sg * 7.0f > local_max) local_max = sg * 7.0f;
+    }
+    s_max_sh[tid] = local_max;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off && s_max_sh[tid + off] > s_max_sh[tid]) {
+            s_max_sh[tid] = s_max_sh[tid + off];
+        }
+        __syncthreads();
+    }
+    float row_scale = fmaxf(s_max_sh[0] / 127.0f, 1e-12f);
+    if (tid == 0) out_row_scale[n] = row_scale;
+    float inv_row = 1.0f / row_scale;
+
+    int U = K >> 3; // K / 8
+    int k64 = K >> 6;
+    int d0 = n >> 3;
+    int d1 = n & 7;
+    for (int u = tid; u < U; u += blockDim.x) {
+        int d2 = u >> 3;
+        int d3 = (u >> 2) & 1;
+        int d4 = u & 3;
+        int lane = (d1 << 2) | d4;
+        size_t src_idx = ((((size_t)d0 * k64 + d2) << 5) + lane) * 2 + d3;
+        int packed = b_preswizzled[src_idx];
+        int g = u >> 5;
+        float sg = h2f(s_grp[(size_t)n * G + g]) * inv_row;
+        size_t dst_base = (size_t)n * K + (size_t)u * 8;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            int nib = (packed << (28 - i * 4)) >> 28; // sign-extend 4-bit [-8..7]
+            int q = __float2int_rn((float)nib * sg);
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            out_i8[dst_base + i] = (u8)((signed char)q);
+        }
+    }
+}
+
 extern "C" __global__ void dequant_sym_w4a4(const u8* q, const u16* scale, void* out,
                                             unsigned long long N, unsigned long long K, int okind) {
     unsigned long long n = N * K;
@@ -4294,6 +4350,47 @@ impl CustomOp2 for DequantSymW4A4 {
         unsafe { b.launch(grid_for(n)) }.w()?;
         Ok((out, Shape::from((rows, self.k))))
     }
+}
+
+
+pub fn unswizzle_ampere_w4a4_to_i8(b_preswizzled: &Tensor, s_grp: &Tensor, n: usize, k: usize) -> Result<(Tensor, Tensor)> {
+    use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+    if n % 8 != 0 || k % 256 != 0 {
+        candle_core::bail!("unswizzle_ampere_w4a4_to_i8 requires N%8==0 and K%256==0, got N={n}, K={k}");
+    }
+    let bp = b_preswizzled.contiguous()?;
+    let sg = s_grp.to_dtype(DType::F16)?.contiguous()?;
+    let dev = match bp.device() {
+        candle_core::Device::Cuda(c) => c.clone(),
+        _ => candle_core::bail!("unswizzle_ampere_w4a4_to_i8: CUDA only"),
+    };
+    let func = dev.get_or_load_custom_func("unswizzle_ampere_w4a4_to_i8", MODULE, ptx_for(&dev)?)?;
+    let t_i8 = Tensor::zeros((n, k), DType::U8, bp.device())?;
+    let t_sc = Tensor::zeros((n, 1), DType::F32, bp.device())?;
+    {
+        let (bs, bl) = bp.storage_and_layout();
+        let bptr = match &*bs { Storage::Cuda(c) => dev_ptr(c, bl)?, _ => unreachable!() };
+        let (ss, sl) = sg.storage_and_layout();
+        let sptr = match &*ss { Storage::Cuda(c) => dev_ptr(c, sl)?, _ => unreachable!() };
+        let (os, ol) = t_i8.storage_and_layout();
+        let optr = match &*os { Storage::Cuda(c) => dev_ptr(c, ol)?, _ => unreachable!() };
+        let (scs, scl) = t_sc.storage_and_layout();
+        let scptr = match &*scs { Storage::Cuda(c) => dev_ptr(c, scl)?, _ => unreachable!() };
+        let n_i32 = n as i32;
+        let k_i32 = k as i32;
+        let cfg = LaunchConfig { grid_dim: (n as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        unsafe {
+            let stream = dev.cuda_stream(); let mut b = stream.launch_builder(&func);
+            b.arg(&bptr);
+            b.arg(&sptr);
+            b.arg(&optr);
+            b.arg(&scptr);
+            b.arg(&n_i32);
+            b.arg(&k_i32);
+            b.launch(cfg).map_err(|e| candle_core::Error::Msg(format!("unswizzle_ampere_w4a4_to_i8: {e:?}")))?;
+        }
+    }
+    Ok((t_i8, t_sc))
 }
 
 pub fn dequant_sym_w4a4(q: &Tensor, scale: &Tensor, out: DType) -> Result<Tensor> {

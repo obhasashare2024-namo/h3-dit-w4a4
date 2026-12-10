@@ -1390,6 +1390,12 @@ pub fn log_int8_audit(tag: &str) {
     eprintln!("[INT8_PATH:{tag}] dp4a_calls={dp4a} prequant_calls={pq} deq_i8_calls={deq_i8} deq_i8_bytes={deq_b} deq_other_calls={deq_o}");
 }
 
+
+pub fn w4a4_sm61_experimental() -> bool {
+    static EXP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EXP.get_or_init(|| std::env::var("H3_W4A4_SM61_EXPERIMENTAL").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false))
+}
+
 pub fn int8_strict_audit() -> bool {
     static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *STRICT.get_or_init(|| {
@@ -1437,7 +1443,7 @@ impl QLinear {
             && self.in_features % 4 == 0
             && self.out_features % 4 == 0;
         if !is_ampere && dev.is_cuda() {
-            if matches!(self.fmt, QFormat::AmpereW4A4Preswizzled { .. } | QFormat::AmpereW4A8Preswizzled { .. }) {
+            if (matches!(self.fmt, QFormat::AmpereW4A4Preswizzled { .. }) && !w4a4_sm61_experimental()) || matches!(self.fmt, QFormat::AmpereW4A8Preswizzled { .. }) {
                 anyhow::bail!("Ampere pre-swizzled model requires sm_80+ GPU; use GGUF (Q2_K/Q3_K_M) or int8_convrot on sm_61");
             }
             if mmq_enabled() && dtype != DType::F32 {
@@ -1455,6 +1461,11 @@ impl QLinear {
         }
         Ok(match &self.fmt {
             QFormat::AmpereW4A4Preswizzled { .. } if dev.is_cuda() && is_ampere => Prepared::W4A4(raw),
+            QFormat::AmpereW4A4Preswizzled { .. } if dev.is_cuda() && !is_ampere && w4a4_sm61_experimental() => {
+                let s_grp = self.scale.as_ref().unwrap().get(dev)?;
+                let (w_i8, row_scale) = kernels::unswizzle_ampere_w4a4_to_i8(&raw.w, &s_grp, self.out_features, self.in_features)?;
+                Prepared::Int8(Raw { w: w_i8, bs: Some(row_scale) })
+            }
             QFormat::AmpereW4A8Preswizzled { .. } if dev.is_cuda() && is_ampere => Prepared::Int8(raw),
             QFormat::Int8 { .. } if int8_enabled() && dev.is_cuda() && (is_ampere || is_dp4a_int8) => {
                 if !is_ampere {
@@ -1497,7 +1508,7 @@ impl QLinear {
                 if let QFormat::Int8 { convrot } = self.fmt {
                     let fuse = convrot.map(|g| kernels::can_fuse_rotation_dev(x.device(), pq.k, g)).unwrap_or(false);
                     if (convrot.is_none() || fuse) && pq.rotate == fuse && x.dims2().map(|(m, k)| m == pq.m && k == pq.k).unwrap_or(false) {
-                        let scale = self.scale.as_ref().unwrap().get(x.device())?;
+                        let scale = match &raw.bs { Some(s) => s.clone(), None => self.scale.as_ref().unwrap().get(x.device())? };
                         AUDIT_DP4A_PQ_CALLS.fetch_add(1, Ordering::Relaxed);
                         return Ok(kernels::int8_linear_prequant(pq, &raw.w, &scale, self.bias.as_ref(), x.dtype())?);
                     }
@@ -1547,7 +1558,7 @@ impl QLinear {
                     QFormat::Int8 { convrot: Some(g) } | QFormat::AsymW4A8 { convrot: Some(g), .. } | QFormat::AmpereW4A8Preswizzled { convrot: Some(g), .. } if !fuse => rotate_activation(&x2, g),
                     _ => Ok(x2),
                 })?;
-                let scale = self.scale.as_ref().unwrap().get(x.device())?;
+                let scale = match &raw.bs { Some(s) => s.clone(), None => self.scale.as_ref().unwrap().get(x.device())? };
                 let _ = chunk;
                 crate::dit::prof::time("  int8 gemm", dev, || Ok(kernels::int8_linear_ex(&xr, &raw.w, &scale, self.bias.as_ref(), x.dtype(), true, fuse)?))
             }
@@ -1571,7 +1582,7 @@ impl QLinear {
             QFormat::Int8 { convrot: Some(g) } | QFormat::AsymW4A8 { convrot: Some(g), .. } | QFormat::SymW4A4 { convrot: Some(g), .. } | QFormat::AmpereW4A8Preswizzled { convrot: Some(g), .. } if !fused_rot => crate::dit::prof::time("  rotate", x.device(), || rotate_activation(&x2, g))?,
             _ => x2,
         };
-        let scale = self.scale.as_ref().unwrap().get(x.device())?;
+        let scale = match &raw.bs { Some(s) => s.clone(), None => self.scale.as_ref().unwrap().get(x.device())? };
         let y = crate::dit::prof::time("  int8 gemm", x.device(), || Ok::<_, anyhow::Error>(crate::attn8::gemm_s8(&xr, &raw.w, &scale, self.bias.as_ref(), swiglu, fused_rot)?))?;
         let mut od = x.dims().to_vec();
         *od.last_mut().unwrap() = if swiglu { self.out_features / 2 } else { self.out_features };
