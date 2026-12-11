@@ -452,25 +452,87 @@ server_9411 --mode vae --port 9003 --models-dir /mnt/4tbs/models --video-device 
 ```
 GTX 1070 (`sm_61`) 实测优化报告见 [docs/SM61_GTX1070_OPT_REPORT.md](docs/SM61_GTX1070_OPT_REPORT.md)。
 
-### 1. 编译纯静态二进制文件
+### 1. 编译统一 `server_9411` 二进制文件
 ```bash
-cargo build --release --bin server_9412
+# Pascal sm_61 (GTX 1070)
+cargo build --release --no-default-features --features cuda,serve --bin server_9411
+
+# Ampere sm_86+ (RTX 3070/40xx)
+cargo build --release --features cuda,flash-attn,serve --bin server_9411
 ```
 
-### 2. 启动推理微服务
+### 2. 启动统一 DiT / VAE 微服务（`--mode dit` / `--mode vae`）
+`server_9411` 统一承载 **H3**、**Sulphur-3**、**LTX-2.5 AV-DiT**（`W4A4` / `INT8 ConvRot` / `Q4_K_M`）与 **H3 / LTX-2.5 VideoVAE & AudioVAE**，支持 `.ini` 白名单预设（`--models-preset`）与不停机热重载：
 ```bash
-# 专为 1080p 全谱系高分辨率优化推荐配置
-./target/release/server_9412   --model /mnt/kxV/models/minimax_h3_fl2va_hyperflow_flash_14b_w4a4_preswizzled.gguf   --port 9412   --vram-blocks 2   --ram-blocks 40   --disk-blocks 5   --reserve-gb 1.5
+# DiT 服务 (9004 端口)：自动识别 H3 / Sulphur-3 / LTX-2.5 与 sm_61/sm_86 算子
+./target/release/server_9411 \
+  --mode dit \
+  --port 9004 \
+  --models-dir /mnt/4tbs/models \
+  --models-preset /mnt/4tbs/models/presets \
+  --lazy-load
+
+# VAE 服务 (9003 端口)：支持 INT8 ConvRot + F16 __dp4a 零反量化解码与 HTTP 显存卸载
+./target/release/server_9411 \
+  --mode vae \
+  --port 9003 \
+  --models-dir /mnt/4tbs/models \
+  --models-preset /mnt/4tbs/models/presets
+
+# 离线校验 presets/*.ini 配置目录（exit 0 = 合法）
+./target/release/server_9411 --check-presets /mnt/4tbs/models/presets
 ```
 
-### 3. 健康检查与采样调用
+### 3. HTTP 接口调用（`/health`、`/models/*`、`/sample`、`/decode`）
+`--mode dit` 与 `--mode vae` 现已完全对齐生命周期接口，并内置 `InflightGuard`（采样/解码期间调用卸载返回 `409 Conflict`）：
 ```bash
-# 探针状态检测
-curl -s http://127.0.0.1:9412/health
+# 健康检查与当前驻留模型/显存状态
+curl -s http://127.0.0.1:9004/health
+curl -s http://127.0.0.1:9003/health
 
-# 发送 1080p 采样单步工单
-curl -X POST http://127.0.0.1:9412/sample_step   -H "Content-Type: application/octet-stream"   --data-binary @stage1_input_1080p_5s.edbin   --output stage2_output_1080p_5s.edbin
+# 查看白名单模型，以及修改 .ini 后免重启热重载
+curl -s http://127.0.0.1:9004/models
+curl -s -X POST http://127.0.0.1:9004/models/reload-presets
+curl -s -X POST http://127.0.0.1:9003/models/reload-presets
+
+# 显式加载并采样 DiT（生成 .edlat）
+curl -s -X POST http://127.0.0.1:9004/models/load \
+  -H "Content-Type: application/json" -d '{"model":"ltx25-dit"}'
+curl -s -X POST http://127.0.0.1:9004/sample \
+  -H "Content-Type: application/json" \
+  -d '{"latent_path":"/mnt/4tbs/tmp/e2e_ltx25_bundle.edbin","output_path":"/mnt/4tbs/tmp/out.edlat","steps":8,"seed":42,"model":"ltx25-dit"}'
+
+# 解码前卸载 9004 DiT 显存（drop -> dev.synchronize() -> trim_pool()）
+curl -s -X POST http://127.0.0.1:9004/models/unload
+
+# 在 9003 解码 .edlat -> .mp4 + .wav（自动走 INT8 ConvRot VideoVAE + __dp4a）
+curl -s -X POST http://127.0.0.1:9003/decode \
+  -H "Content-Type: application/json" \
+  -d '{"latent_path":"/mnt/4tbs/tmp/out.edlat","output_path":"/mnt/R2D/video/output/out.mp4","dit_hint":"ltx25-vae"}'
+
+# 解码完成后卸载 9003 VAE 显存（83–296 ms 释放 ~1.5 GiB，回落至 ~207 MiB 空载基线）
+curl -s -X POST http://127.0.0.1:9003/models/unload
 ```
+
+### 4. 核心环境变量与默认预设（DEF-444 – DEF-455）
+| 变量 / 预设文件 | 默认值 | 说明 |
+|---|---|---|
+| `H3_INT8_STRICT` | `1` (开启) | 严禁 CUDA 上 `INT8 -> F32` 反量化回退（强制 `deq_i8_calls == 0`），全部直通 `cublasGemmEx __dp4a`。 |
+| `H3_VAE_F16_DP4A` | `1` (开启) | 放行 **H3 VideoVAE INT8** 与 **LTX-2.5 VideoVAE INT8** 使用 `F16` 激活存储 + `__dp4a` 直解码。 |
+| `H3_W4A4_SM61_EXPERIMENTAL` | `1` (开启) | 在 `sm_61` 上通过 `UnswizzleScratch` 将 `ampere_w4a4_group256_preswizzled` 解包直通 `__dp4a`（支持 LTX-2.5 / Sulphur-3 W4A4）。 |
+| `H3_LTX25_VAE_TWO_PASS` / `CHUNK_T` | `1` / `8` | Stage-5 双通道无冗余预计算与 `chunk_t=8` 滑窗解码，确保 8 GB 显存零 OOM 跑通 `1080p`。 |
+| `ltx25-dit.ini` / `ltx25-w4a4-dit.ini` | `W4A4` (`vram=4, ram=44`) | 默认指向 `ltx25_uncensored_v1.1_w4a4_preswizzled.safetensors`，兼顾 `1080p 3s` 提速与 `<= 7.4 GB` 显存门禁。 |
+| `ltx25-vae.ini` / `ltx25-int8-vae.ini` | `INT8 ConvRot` | 统一指向 `ltx25_uncensored_video_vae_int8_convrot.safetensors`（`1.06 GB`，`132` 层 2D Linear 量化）。 |
+
+### 5. GTX 1070 (`sm_61`, 8 GB VRAM) 最新实测汇总（DEF-450 – DEF-455）
+| 模型 / 配置 | 分辨率与时长 | DiT 耗时 | 峰值显存 | VAE (`INT8 __dp4a`) | 端到端总耗时 |
+|---|---|---|---|---|---|
+| **LTX-2.5 W4A4** (`vram=0`) | `768×448` 3s (8 步) | `141.04s` (`17.63 s/it`) | `3,019 MiB` | `155.23s` | `296.27s` |
+| **LTX-2.5 W4A4** (`vram=0`) | `768×448` 8s (`193f`, 8 步) | `143.97s` (`18.00 s/it`) | `2,955 MiB` | `257.24s` | `401.21s` |
+| **LTX-2.5 W4A4** (`vram=4`) | `1920×1088` 3s (`73f`, 8 步) | **`873.96s`** (`109.24 s/it`) | **`7,305 MiB`** | **`915.35s`** | **`1,789.31s`**（较 `DEF-433` 快 `3.03×`） |
+| **LTX-2.5 INT8** (`vram=10`) | `768×448` 3s (8 步) | `140.93s` (`17.62 s/it`) | `6,737 MiB` | `144.24s` | `285.17s` |
+| **Sulphur-3 W4A4** (`ram=50`) | `768×448` 3s (6 步) | `309.74s` (热算 `46.26 s/it`) | — | `79.67s` (`H3 VAE INT8`, `1.69×`) | `389.41s` |
+| **Sulphur-3 W4A4** (`ram=50`) | `1920×1088` 3s (6 步) | `3,674.21s` (`612.37 s/it`) | `6,745 MiB` | — | — |
 
 ---
 

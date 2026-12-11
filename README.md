@@ -449,34 +449,87 @@ Use the single repo-root [`install.sh`](install.sh) installer. It auto-detects y
 ```
 For GTX 1070 (`sm_61`) optimization details, see [docs/SM61_GTX1070_OPT_REPORT.md](docs/SM61_GTX1070_OPT_REPORT.md).
 
-### 1. Build Single Binary
+### 1. Build Unified `server_9411` Binary
 ```bash
-cargo build --release --bin server_9412
+# Pascal sm_61 (GTX 1070)
+cargo build --release --no-default-features --features cuda,serve --bin server_9411
+
+# Ampere sm_86+ (RTX 3070/40xx)
+cargo build --release --features cuda,flash-attn,serve --bin server_9411
 ```
 
-### 2. Launch Service
+### 2. Launch Unified DiT & VAE Microservices (`--mode dit` / `--mode vae`)
+`server_9411` unifies **H3**, **Sulphur-3**, and **LTX-2.5 AV-DiT** (`W4A4` / `INT8 ConvRot` / `Q4_K_M`) alongside **H3 / LTX-2.5 VideoVAE & AudioVAE**, with preset whitelisting (`--models-preset`) and dynamic hot-reloading:
 ```bash
-# Optimal for 1080p High-Resolution (3s, 5s, 8s, 12s)
-./target/release/server_9412 \
-  --model /mnt/kxV/models/minimax_h3_fl2va_hyperflow_flash_14b_w4a4_preswizzled.gguf \
-  --port 9412 \
-  --vram-blocks 2 \
-  --ram-blocks 40 \
-  --disk-blocks 5 \
-  --reserve-gb 1.5
+# DiT service (Port 9004): auto-detects H3 / Sulphur-3 / LTX-2.5 & sm_61/sm_86 kernels
+./target/release/server_9411 \
+  --mode dit \
+  --port 9004 \
+  --models-dir /mnt/4tbs/models \
+  --models-preset /mnt/4tbs/models/presets \
+  --lazy-load
+
+# VAE service (Port 9003): INT8 ConvRot + F16 __dp4a zero-dequant decoding + HTTP unload
+./target/release/server_9411 \
+  --mode vae \
+  --port 9003 \
+  --models-dir /mnt/4tbs/models \
+  --models-preset /mnt/4tbs/models/presets
+
+# Validate preset .ini directory offline (exit 0 = valid)
+./target/release/server_9411 --check-presets /mnt/4tbs/models/presets
 ```
 
-### 3. Health & Sampling Probes
+### 3. HTTP Endpoints (`/health`, `/models/*`, `/sample`, `/decode`)
+Both `--mode dit` and `--mode vae` share the same lifecycle API with `InflightGuard` (`409 Conflict` if called while sampling/decoding):
 ```bash
-# Check service status
-curl -s http://127.0.0.1:9412/health
+# Health & active model/VRAM status
+curl -s http://127.0.0.1:9004/health
+curl -s http://127.0.0.1:9003/health
 
-# Trigger 1080p sampling step
-curl -X POST http://127.0.0.1:9412/sample_step \
-  -H "Content-Type: application/octet-stream" \
-  --data-binary @stage1_input_1080p_5s.edbin \
-  --output stage2_output_1080p_5s.edbin
+# List whitelisted presets & hot-reload modified .ini files without restart
+curl -s http://127.0.0.1:9004/models
+curl -s -X POST http://127.0.0.1:9004/models/reload-presets
+curl -s -X POST http://127.0.0.1:9003/models/reload-presets
+
+# Explicit load & sample (DiT -> .edlat)
+curl -s -X POST http://127.0.0.1:9004/models/load \
+  -H "Content-Type: application/json" -d '{"model":"ltx25-dit"}'
+curl -s -X POST http://127.0.0.1:9004/sample \
+  -H "Content-Type: application/json" \
+  -d '{"latent_path":"/mnt/4tbs/tmp/e2e_ltx25_bundle.edbin","output_path":"/mnt/4tbs/tmp/out.edlat","steps":8,"seed":42,"model":"ltx25-dit"}'
+
+# Unload DiT weights from VRAM before VAE decode (drop -> dev.synchronize() -> trim_pool())
+curl -s -X POST http://127.0.0.1:9004/models/unload
+
+# Decode .edlat -> .mp4 + .wav on 9003 (uses INT8 ConvRot VideoVAE + __dp4a)
+curl -s -X POST http://127.0.0.1:9003/decode \
+  -H "Content-Type: application/json" \
+  -d '{"latent_path":"/mnt/4tbs/tmp/out.edlat","output_path":"/mnt/R2D/video/output/out.mp4","dit_hint":"ltx25-vae"}'
+
+# Unload cached VAE weights from VRAM (83–296 ms, frees ~1.5 GiB back to ~207 MiB idle)
+curl -s -X POST http://127.0.0.1:9003/models/unload
 ```
+
+### 4. Key Runtime Environment Flags & Default Presets (DEF-444 – DEF-455)
+| Variable / Preset | Default | Purpose |
+|---|---|---|
+| `H3_INT8_STRICT` | `1` (true) | Strictly forbids `INT8 -> F32` dequant fallback on CUDA (`deq_i8_calls == 0`), enforcing `cublasGemmEx __dp4a`. |
+| `H3_VAE_F16_DP4A` | `1` (true) | Enables `F16` activation storage + `__dp4a` direct GEMM across **both** `H3 VideoVAE INT8` and `LTX-2.5 VideoVAE INT8`. |
+| `H3_W4A4_SM61_EXPERIMENTAL` | `1` (true) | Unswizzles `ampere_w4a4_group256_preswizzled` on `sm_61` via `UnswizzleScratch` directly into `cublasGemmEx __dp4a`. |
+| `H3_LTX25_VAE_TWO_PASS` / `CHUNK_T` | `1` / `8` | Two-pass Stage-5 halo-free Q/K/V precompute & `chunk_t=8` sliding window for 8 GB `1080p` decoding. |
+| `ltx25-dit.ini` / `ltx25-w4a4-dit.ini` | `W4A4` (`vram=4, ram=44`) | Default LTX-2.5 preset (`ltx25_uncensored_v1.1_w4a4_preswizzled.safetensors`), tuned for 8 GB `1080p 3s` (`<= 7.4 GB` peak). |
+| `ltx25-vae.ini` / `ltx25-int8-vae.ini` | `INT8 ConvRot` | Points to `ltx25_uncensored_video_vae_int8_convrot.safetensors` (`1.06 GB`, `132` quantized 2D Linear layers). |
+
+### 5. Latest GTX 1070 (`sm_61`, 8 GB VRAM) Verified Benchmarks (DEF-450 – DEF-455)
+| Pipeline / Model | Resolution & Duration | DiT Latency | Peak VRAM | VAE (`INT8 __dp4a`) | Total E2E |
+|---|---|---|---|---|---|
+| **LTX-2.5 W4A4** (`vram=0`) | `768×448` 3s (8 steps) | `141.04s` (`17.63 s/it`) | `3,019 MiB` | `155.23s` | `296.27s` |
+| **LTX-2.5 W4A4** (`vram=0`) | `768×448` 8s (`193f`, 8 steps) | `143.97s` (`18.00 s/it`) | `2,955 MiB` | `257.24s` | `401.21s` |
+| **LTX-2.5 W4A4** (`vram=4`) | `1920×1088` 3s (`73f`, 8 steps) | **`873.96s`** (`109.24 s/it`) | **`7,305 MiB`** | **`915.35s`** | **`1,789.31s`** (`3.03×` vs `DEF-433`) |
+| **LTX-2.5 INT8** (`vram=10`) | `768×448` 3s (8 steps) | `140.93s` (`17.62 s/it`) | `6,737 MiB` | `144.24s` | `285.17s` |
+| **Sulphur-3 W4A4** (`ram=50`) | `768×448` 3s (6 steps) | `309.74s` (`46.26 s/it` warm) | — | `79.67s` (`H3 VAE INT8`, `1.69×`) | `389.41s` |
+| **Sulphur-3 W4A4** (`ram=50`) | `1920×1088` 3s (6 steps) | `3,674.21s` (`612.37 s/it`) | `6,745 MiB` | — | — |
 
 ---
 

@@ -421,34 +421,87 @@ WebLLM Farm のリサーチャー（`rc001` - Claude Sonnet 5.5 および `sp001
 ./install.sh --cap 61 --models-dir /mnt/4tbs/models
 ```
 
-### 1. 単一静的バイナリのビルド
+### 1. 統合バイナリ `server_9411` のビルド
 ```bash
-cargo build --release --bin server_9412
+# Pascal sm_61 (GTX 1070)
+cargo build --release --no-default-features --features cuda,serve --bin server_9411
+
+# Ampere sm_86+ (RTX 3070/40xx)
+cargo build --release --features cuda,flash-attn,serve --bin server_9411
 ```
 
-### 2. マイクロサービスの起動
+### 2. 統合 DiT / VAE マイクロサービス起動（`--mode dit` / `--mode vae`）
+`server_9411` は **H3**・**Sulphur-3**・**LTX-2.5 AV-DiT**（`W4A4` / `INT8 ConvRot` / `Q4_K_M`）および **H3 / LTX-2.5 VideoVAE & AudioVAE** を単一バイナリで提供し、`.ini` プリセットホワイトリスト（`--models-preset`）と無停止リロードに対応します：
 ```bash
-# 1080p 全解像度向け推奨起動パラメータ
-./target/release/server_9412 \
-  --model /mnt/kxV/models/minimax_h3_fl2va_hyperflow_flash_14b_w4a4_preswizzled.gguf \
-  --port 9412 \
-  --vram-blocks 2 \
-  --ram-blocks 40 \
-  --disk-blocks 5 \
-  --reserve-gb 1.5
+# DiT サービス (Port 9004): H3 / Sulphur-3 / LTX-2.5 および sm_61/sm_86 カーネルを自動選択
+./target/release/server_9411 \
+  --mode dit \
+  --port 9004 \
+  --models-dir /mnt/4tbs/models \
+  --models-preset /mnt/4tbs/models/presets \
+  --lazy-load
+
+# VAE サービス (Port 9003): INT8 ConvRot + F16 __dp4a ゼロ逆量子化デコード & HTTP アンロード対応
+./target/release/server_9411 \
+  --mode vae \
+  --port 9003 \
+  --models-dir /mnt/4tbs/models \
+  --models-preset /mnt/4tbs/models/presets
+
+# プリセット .ini ディレクトリのオフライン検証（exit 0 = 正常）
+./target/release/server_9411 --check-presets /mnt/4tbs/models/presets
 ```
 
-### 3. ヘルスチェックとサンプリング実行
+### 3. HTTP エンドポイント（`/health`, `/models/*`, `/sample`, `/decode`）
+`--mode dit` と `--mode vae` の双方が同一のライフサイクル API と `InflightGuard`（推論中のアンロード要求は `409 Conflict`）を備えます：
 ```bash
-# ヘルスチェック
-curl -s http://127.0.0.1:9412/health
+# ヘルスチェックと常駐モデル・VRAM 状態確認
+curl -s http://127.0.0.1:9004/health
+curl -s http://127.0.0.1:9003/health
 
-# 1080p サンプリングステップ実行
-curl -X POST http://127.0.0.1:9412/sample_step \
-  -H "Content-Type: application/octet-stream" \
-  --data-binary @stage1_input_1080p_5s.edbin \
-  --output stage2_output_1080p_5s.edbin
+# ホワイトリスト一覧取得・.ini 変更後の無停止リロード
+curl -s http://127.0.0.1:9004/models
+curl -s -X POST http://127.0.0.1:9004/models/reload-presets
+curl -s -X POST http://127.0.0.1:9003/models/reload-presets
+
+# DiT ロード & サンプリング（.edlat 生成）
+curl -s -X POST http://127.0.0.1:9004/models/load \
+  -H "Content-Type: application/json" -d '{"model":"ltx25-dit"}'
+curl -s -X POST http://127.0.0.1:9004/sample \
+  -H "Content-Type: application/json" \
+  -d '{"latent_path":"/mnt/4tbs/tmp/e2e_ltx25_bundle.edbin","output_path":"/mnt/4tbs/tmp/out.edlat","steps":8,"seed":42,"model":"ltx25-dit"}'
+
+# VAE デコード前に 9004 の DiT VRAM を解放（drop -> dev.synchronize() -> trim_pool()）
+curl -s -X POST http://127.0.0.1:9004/models/unload
+
+# 9003 で .edlat -> .mp4 + .wav デコード（INT8 ConvRot VideoVAE + __dp4a 使用）
+curl -s -X POST http://127.0.0.1:9003/decode \
+  -H "Content-Type: application/json" \
+  -d '{"latent_path":"/mnt/4tbs/tmp/out.edlat","output_path":"/mnt/R2D/video/output/out.mp4","dit_hint":"ltx25-vae"}'
+
+# デコード後に 9003 の VAE VRAM を解放（83–296 ms で ~1.5 GiB 解放し ~207 MiB へ復帰）
+curl -s -X POST http://127.0.0.1:9003/models/unload
 ```
+
+### 4. 主要環境変数とデフォルトプリセット（DEF-444 – DEF-455）
+| 変数 / プリセット | デフォルト | 役割 |
+|---|---|---|
+| `H3_INT8_STRICT` | `1` (有効) | CUDA 上での `INT8 -> F32` 逆量子化フォールバックを厳禁し（`deq_i8_calls == 0`）、`cublasGemmEx __dp4a` を強制。 |
+| `H3_VAE_F16_DP4A` | `1` (有効) | **H3 VideoVAE INT8** および **LTX-2.5 VideoVAE INT8** の双方で `F16` 活性化 + `__dp4a` 直接計算を有効化。 |
+| `H3_W4A4_SM61_EXPERIMENTAL` | `1` (有効) | `sm_61` 上で `UnswizzleScratch` 経由により `ampere_w4a4_group256_preswizzled` を `__dp4a` へ直通展開。 |
+| `H3_LTX25_VAE_TWO_PASS` / `CHUNK_T` | `1` / `8` | Stage-5 2パス事前計算と `chunk_t=8` スライディングデコードにより 8 GB 環境で `1080p` OOM を回避。 |
+| `ltx25-dit.ini` / `ltx25-w4a4-dit.ini` | `W4A4` (`vram=4, ram=44`) | `ltx25_uncensored_v1.1_w4a4_preswizzled.safetensors` をデフォルト化し、`1080p 3s` を `<= 7.4 GB` 内で高速実行。 |
+| `ltx25-vae.ini` / `ltx25-int8-vae.ini` | `INT8 ConvRot` | `ltx25_uncensored_video_vae_int8_convrot.safetensors`（`1.06 GB`、2D Linear 132層量子化）を参照。 |
+
+### 5. GTX 1070 (`sm_61`, 8 GB VRAM) 最新実測ベンチマーク（DEF-450 – DEF-455）
+| パイプライン / モデル | 解像度・尺 | DiT 所要時間 | ピーク VRAM | VAE (`INT8 __dp4a`) | 合計 E2E |
+|---|---|---|---|---|---|
+| **LTX-2.5 W4A4** (`vram=0`) | `768×448` 3s (8 step) | `141.04s` (`17.63 s/it`) | `3,019 MiB` | `155.23s` | `296.27s` |
+| **LTX-2.5 W4A4** (`vram=0`) | `768×448` 8s (`193f`, 8 step) | `143.97s` (`18.00 s/it`) | `2,955 MiB` | `257.24s` | `401.21s` |
+| **LTX-2.5 W4A4** (`vram=4`) | `1920×1088` 3s (`73f`, 8 step) | **`873.96s`** (`109.24 s/it`) | **`7,305 MiB`** | **`915.35s`** | **`1,789.31s`**（`DEF-433` 比 `3.03×`） |
+| **LTX-2.5 INT8** (`vram=10`) | `768×448` 3s (8 step) | `140.93s` (`17.62 s/it`) | `6,737 MiB` | `144.24s` | `285.17s` |
+| **Sulphur-3 W4A4** (`ram=50`) | `768×448` 3s (6 step) | `309.74s` (warm `46.26 s/it`) | — | `79.67s` (`H3 VAE INT8`, `1.69×`) | `389.41s` |
+| **Sulphur-3 W4A4** (`ram=50`) | `1920×1088` 3s (6 step) | `3,674.21s` (`612.37 s/it`) | `6,745 MiB` | — | — |
 
 ---
 
