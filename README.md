@@ -511,7 +511,33 @@ curl -s -X POST http://127.0.0.1:9003/decode \
 curl -s -X POST http://127.0.0.1:9003/models/unload
 ```
 
-### 4. Key Runtime Environment Flags & Default Presets (DEF-444 – DEF-455)
+#### Arbitrary `cpu` / `gpu` Backend Selection in `--mode vae` (Video & Audio Independent)
+`server_9411 --mode vae` supports **independent per-modality device routing** with 3-tier precedence (**per-request `/decode` JSON > `.ini` preset > CLI startup flags**):
+- **CLI startup defaults**: `--video-device cpu|gpu` (default `cpu`) and `--audio-device cpu|gpu` (default `cpu`), plus `--video-vae` / `--audio-vae`.
+- **Preset `.ini` keys**: `video-device = gpu` / `audio-device = cpu` (see `ltx25-vae.ini`, `h3-vae.ini`).
+- **Per-request `/decode` override**: pass `"video_device": "cpu"|"gpu"` and/or `"audio_device": "cpu"|"gpu"` (plus optional `"video_vae"` / `"audio_vae"`) in any combination:
+  ```bash
+  # Hybrid (Recommended): VideoVAE INT8 on GPU (__dp4a) + AudioVAE on CPU (0 MiB VRAM)
+  curl -s -X POST http://127.0.0.1:9003/decode -H "Content-Type: application/json" \
+    -d '{"latent_path":"/mnt/4tbs/tmp/out.edlat","output_path":"/mnt/R2D/video/output/out.mp4","dit_hint":"ltx25-vae","video_device":"gpu","audio_device":"cpu"}'
+
+  # Pure CPU fallback (0 MiB VRAM used; CUDA device is not initialized when both are "cpu")
+  curl -s -X POST http://127.0.0.1:9003/decode -H "Content-Type: application/json" \
+    -d '{"latent_path":"/mnt/4tbs/tmp/out.edlat","output_path":"/mnt/R2D/video/output/out_cpu.mp4","dit_hint":"ltx25-vae","video_device":"cpu","audio_device":"cpu"}'
+  ```
+
+### 4. Recommended `INT8 ConvRot` VAE Quantization & Compression Script
+- **Recommendation**: Quantize **both `H3 VideoVAE`** (`4.9 GB -> 2.7 GB`, **`1.69×`** faster `134.6s -> 79.67s`) and **`LTX-2.5 VideoVAE`** (`1,472 MB -> 1,057.6 MB`, `132` 2D Linear layers) to **`INT8 ConvRot`** instead of running native `FP16/BF16`, paired with `H3_INT8_STRICT=1` and `H3_VAE_F16_DP4A=1` for zero-dequant `cublasGemmEx __dp4a` decoding. Keep `AudioVAE` (`348–578 MB`) in `FP32/BF16` on `audio-device = cpu`.
+- **Compression Script**: Use [`tools/convert_to_int8_convrot.py`](tools/convert_to_int8_convrot.py) (Hadamard-256 ConvRot + per-row `int8` symmetric quantization, skipping Conv3D/5D & small norms):
+  ```bash
+  # Compress LTX-2.5 VideoVAE (or H3 VideoVAE / DiT) to INT8 ConvRot
+  python3 tools/convert_to_int8_convrot.py \
+    --input /mnt/4tbs/models/vae/ltx25_uncensored_video_vae.safetensors \
+    --output /mnt/4tbs/models/vae/ltx25_uncensored_video_vae_int8_convrot.safetensors \
+    --group-size 256 --min-out 64
+  ```
+
+### 5. Key Runtime Environment Flags & Default Presets (DEF-444 – DEF-455)
 | Variable / Preset | Default | Purpose |
 |---|---|---|
 | `H3_INT8_STRICT` | `1` (true) | Strictly forbids `INT8 -> F32` dequant fallback on CUDA (`deq_i8_calls == 0`), enforcing `cublasGemmEx __dp4a`. |
@@ -521,7 +547,7 @@ curl -s -X POST http://127.0.0.1:9003/models/unload
 | `ltx25-dit.ini` / `ltx25-w4a4-dit.ini` | `W4A4` (`vram=4, ram=44`) | Default LTX-2.5 preset (`ltx25_uncensored_v1.1_w4a4_preswizzled.safetensors`), tuned for 8 GB `1080p 3s` (`<= 7.4 GB` peak). |
 | `ltx25-vae.ini` / `ltx25-int8-vae.ini` | `INT8 ConvRot` | Points to `ltx25_uncensored_video_vae_int8_convrot.safetensors` (`1.06 GB`, `132` quantized 2D Linear layers). |
 
-### 5. Latest GTX 1070 (`sm_61`, 8 GB VRAM) Verified Benchmarks (DEF-450 – DEF-455)
+### 6. Latest GTX 1070 (`sm_61`, 8 GB VRAM) Verified Benchmarks (DEF-450 – DEF-455)
 | Pipeline / Model | Resolution & Duration | DiT Latency | Peak VRAM | VAE (`INT8 __dp4a`) | Total E2E |
 |---|---|---|---|---|---|
 | **LTX-2.5 W4A4** (`vram=0`) | `768×448` 3s (8 steps) | `141.04s` (`17.63 s/it`) | `3,019 MiB` | `155.23s` | `296.27s` |

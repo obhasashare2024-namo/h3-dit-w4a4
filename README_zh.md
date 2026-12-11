@@ -514,7 +514,33 @@ curl -s -X POST http://127.0.0.1:9003/decode \
 curl -s -X POST http://127.0.0.1:9003/models/unload
 ```
 
-### 4. 核心环境变量与默认预设（DEF-444 – DEF-455）
+#### `--mode vae` 下视觉与音频模块 `cpu` / `gpu` 任意后端独立选择
+`server_9411 --mode vae` 支持**视频与音频模块独立指定计算设备**，按三级优先级生效（**单次 `/decode` 请求 JSON > `.ini` 预设 > CLI 启动参数**）：
+- **CLI 启动默认**：`--video-device cpu|gpu`（默认 `cpu`）、`--audio-device cpu|gpu`（默认 `cpu`），以及 `--video-vae` / `--audio-vae`。
+- **预设 `.ini` 配置**：`video-device = gpu`、`audio-device = cpu`（见 `ltx25-vae.ini`、`h3-vae.ini`）。
+- **单次 `/decode` 请求热切换**：可任意组合 `"video_device"` 与 `"audio_device"`（`cpu` / `gpu`）及 `"video_vae"` / `"audio_vae"`：
+  ```bash
+  # 混合推荐：VideoVAE INT8 走 GPU (__dp4a) + AudioVAE 走 CPU（零显存占用）
+  curl -s -X POST http://127.0.0.1:9003/decode -H "Content-Type: application/json" \
+    -d '{"latent_path":"/mnt/4tbs/tmp/out.edlat","output_path":"/mnt/R2D/video/output/out.mp4","dit_hint":"ltx25-vae","video_device":"gpu","audio_device":"cpu"}'
+
+  # 纯 CPU 零显存兜底（双端均为 cpu 时不初始化 CUDA 上下文，0 MiB VRAM）
+  curl -s -X POST http://127.0.0.1:9003/decode -H "Content-Type: application/json" \
+    -d '{"latent_path":"/mnt/4tbs/tmp/out.edlat","output_path":"/mnt/R2D/video/output/out_cpu.mp4","dit_hint":"ltx25-vae","video_device":"cpu","audio_device":"cpu"}'
+  ```
+
+### 4. `INT8 ConvRot` VAE 量化推荐与压制脚本
+- **量化推荐**：强烈建议将 **`H3 VideoVAE`**（`4.9 GB -> 2.7 GB`，实测提速 **`1.69×`**：`134.6s -> 79.67s`）与 **`LTX-2.5 VideoVAE`**（`1,472 MB -> 1,057.6 MB`，量化 `132` 层 2D Linear）统一压制为 **`INT8 ConvRot`** 取代原版 FP16/BF16，配合 `H3_INT8_STRICT=1` 与 `H3_VAE_F16_DP4A=1` 全走零反量化 `cublasGemmEx __dp4a`；`AudioVAE`（`348–578 MB`）建议保持 `FP32/BF16` 运行于 `audio-device = cpu`。
+- **压制脚本**：使用仓库内置 [`tools/convert_to_int8_convrot.py`](tools/convert_to_int8_convrot.py)（Hadamard-256 ConvRot + 按行对称 INT8 量化，自动保留 Conv3D/5D 与 Norm 层）：
+  ```bash
+  # 将 LTX-2.5 VideoVAE（或 H3 VideoVAE / DiT）压制为 INT8 ConvRot
+  python3 tools/convert_to_int8_convrot.py \
+    --input /mnt/4tbs/models/vae/ltx25_uncensored_video_vae.safetensors \
+    --output /mnt/4tbs/models/vae/ltx25_uncensored_video_vae_int8_convrot.safetensors \
+    --group-size 256 --min-out 64
+  ```
+
+### 5. 核心环境变量与默认预设（DEF-444 – DEF-455）
 | 变量 / 预设文件 | 默认值 | 说明 |
 |---|---|---|
 | `H3_INT8_STRICT` | `1` (开启) | 严禁 CUDA 上 `INT8 -> F32` 反量化回退（强制 `deq_i8_calls == 0`），全部直通 `cublasGemmEx __dp4a`。 |
@@ -524,7 +550,7 @@ curl -s -X POST http://127.0.0.1:9003/models/unload
 | `ltx25-dit.ini` / `ltx25-w4a4-dit.ini` | `W4A4` (`vram=4, ram=44`) | 默认指向 `ltx25_uncensored_v1.1_w4a4_preswizzled.safetensors`，兼顾 `1080p 3s` 提速与 `<= 7.4 GB` 显存门禁。 |
 | `ltx25-vae.ini` / `ltx25-int8-vae.ini` | `INT8 ConvRot` | 统一指向 `ltx25_uncensored_video_vae_int8_convrot.safetensors`（`1.06 GB`，`132` 层 2D Linear 量化）。 |
 
-### 5. GTX 1070 (`sm_61`, 8 GB VRAM) 最新实测汇总（DEF-450 – DEF-455）
+### 6. GTX 1070 (`sm_61`, 8 GB VRAM) 最新实测汇总（DEF-450 – DEF-455）
 | 模型 / 配置 | 分辨率与时长 | DiT 耗时 | 峰值显存 | VAE (`INT8 __dp4a`) | 端到端总耗时 |
 |---|---|---|---|---|---|
 | **LTX-2.5 W4A4** (`vram=0`) | `768×448` 3s (8 步) | `141.04s` (`17.63 s/it`) | `3,019 MiB` | `155.23s` | `296.27s` |

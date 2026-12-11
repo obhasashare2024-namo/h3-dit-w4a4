@@ -483,7 +483,33 @@ curl -s -X POST http://127.0.0.1:9003/decode \
 curl -s -X POST http://127.0.0.1:9003/models/unload
 ```
 
-### 4. 主要環境変数とデフォルトプリセット（DEF-444 – DEF-455）
+#### `--mode vae` における映像・音声モジュールの `cpu` / `gpu` 任意バックエンド選択
+`server_9411 --mode vae` は**映像と音声で独立したデバイス指定**に対応し、3 段階の優先順位（**リクエスト `/decode` JSON > `.ini` プリセット > CLI 起動引数**）で解決されます：
+- **CLI デフォルト**：`--video-device cpu|gpu`（既定 `cpu`）、`--audio-device cpu|gpu`（既定 `cpu`）、および `--video-vae` / `--audio-vae`。
+- **プリセット `.ini`**：`video-device = gpu`、`audio-device = cpu`（`ltx25-vae.ini` / `h3-vae.ini` 参照）。
+- **リクエスト単位オーバーライド**：`/decode` に `"video_device"` / `"audio_device"`（`cpu`・`gpu` 任意の組合せ）を指定可能：
+  ```bash
+  # 推奨ハイブリッド：VideoVAE INT8 は GPU (__dp4a)、AudioVAE は CPU（VRAM 消費ゼロ）
+  curl -s -X POST http://127.0.0.1:9003/decode -H "Content-Type: application/json" \
+    -d '{"latent_path":"/mnt/4tbs/tmp/out.edlat","output_path":"/mnt/R2D/video/output/out.mp4","dit_hint":"ltx25-vae","video_device":"gpu","audio_device":"cpu"}'
+
+  # 完全 CPU フォールバック（双方 cpu の場合 CUDA を初期化せず 0 MiB VRAM）
+  curl -s -X POST http://127.0.0.1:9003/decode -H "Content-Type: application/json" \
+    -d '{"latent_path":"/mnt/4tbs/tmp/out.edlat","output_path":"/mnt/R2D/video/output/out_cpu.mp4","dit_hint":"ltx25-vae","video_device":"cpu","audio_device":"cpu"}'
+  ```
+
+### 4. `INT8 ConvRot` VAE 量子化推奨と圧縮スクリプト
+- **推奨構成**：**`H3 VideoVAE`**（`4.9 GB -> 2.7 GB`、実測 **`1.69×`** 高速化 `134.6s -> 79.67s`）および **`LTX-2.5 VideoVAE`**（`1,472 MB -> 1,057.6 MB`、2D Linear 132 層量子化）の双方を純正 FP16/BF16 から **`INT8 ConvRot`** へ量子化し、`H3_INT8_STRICT=1` + `H3_VAE_F16_DP4A=1` でゼロ逆量子化 `cublasGemmEx __dp4a` 推論を行うことを推奨します。`AudioVAE`（`348–578 MB`）は `FP32/BF16` のまま `audio-device = cpu` で動作させます。
+- **圧縮スクリプト**：同梱の [`tools/convert_to_int8_convrot.py`](tools/convert_to_int8_convrot.py)（Hadamard-256 ConvRot + 行単位対称 INT8 量子化、Conv3D/5D や Norm 層は自動保持）を使用します：
+  ```bash
+  # LTX-2.5 VideoVAE（または H3 VideoVAE / DiT）を INT8 ConvRot へ変換
+  python3 tools/convert_to_int8_convrot.py \
+    --input /mnt/4tbs/models/vae/ltx25_uncensored_video_vae.safetensors \
+    --output /mnt/4tbs/models/vae/ltx25_uncensored_video_vae_int8_convrot.safetensors \
+    --group-size 256 --min-out 64
+  ```
+
+### 5. 主要環境変数とデフォルトプリセット（DEF-444 – DEF-455）
 | 変数 / プリセット | デフォルト | 役割 |
 |---|---|---|
 | `H3_INT8_STRICT` | `1` (有効) | CUDA 上での `INT8 -> F32` 逆量子化フォールバックを厳禁し（`deq_i8_calls == 0`）、`cublasGemmEx __dp4a` を強制。 |
@@ -493,7 +519,7 @@ curl -s -X POST http://127.0.0.1:9003/models/unload
 | `ltx25-dit.ini` / `ltx25-w4a4-dit.ini` | `W4A4` (`vram=4, ram=44`) | `ltx25_uncensored_v1.1_w4a4_preswizzled.safetensors` をデフォルト化し、`1080p 3s` を `<= 7.4 GB` 内で高速実行。 |
 | `ltx25-vae.ini` / `ltx25-int8-vae.ini` | `INT8 ConvRot` | `ltx25_uncensored_video_vae_int8_convrot.safetensors`（`1.06 GB`、2D Linear 132層量子化）を参照。 |
 
-### 5. GTX 1070 (`sm_61`, 8 GB VRAM) 最新実測ベンチマーク（DEF-450 – DEF-455）
+### 6. GTX 1070 (`sm_61`, 8 GB VRAM) 最新実測ベンチマーク（DEF-450 – DEF-455）
 | パイプライン / モデル | 解像度・尺 | DiT 所要時間 | ピーク VRAM | VAE (`INT8 __dp4a`) | 合計 E2E |
 |---|---|---|---|---|---|
 | **LTX-2.5 W4A4** (`vram=0`) | `768×448` 3s (8 step) | `141.04s` (`17.63 s/it`) | `3,019 MiB` | `155.23s` | `296.27s` |
