@@ -647,12 +647,14 @@ ffmpeg -y -i video.mp4 -i audio.wav -c:v copy -c:a aac -b:a 192k h3_w4a4_1088p_8
 
 ## Acknowledgments & Credits
 
-We express our profound gratitude to the open-source projects, researchers, and engineers whose groundbreaking work made this project possible:
+We express our profound gratitude to the maintainers, AI collaborators, and open-source pioneers whose work made this project possible:
 
-1. **[edge-dit](https://github.com/apiplant/edge-dit) (C++)**: For pioneering edge-device Diffusion Transformer inference, highly innovative weight quantization strategies, and efficient operator design in native C++.
-2. **[h3-rs](https://github.com/apiplant/h3-rs) (apiplant / Rust)**: For creating the elegant, foundational pure-Rust implementation of the MiniMax H3 pipeline, providing full ComfyUI model ecosystem compatibility and rock-solid architectural references.
-3. **[MiniMax AI](https://www.minimaxi.com/)**: For open-sourcing the extraordinary **MiniMax H3 (HyperFlow Flash FL2VA 14B)** model weights, delivering state-of-the-art text/image-to-video capabilities with synchronized stereo audio.
-4. **[llama.cpp & GGML Community](https://github.com/ggerganov/llama.cpp)**: For defining the GGUF container standard and pioneering high-efficiency quantization formats across the AI industry.
+1. **[obhasashare2024-namo](https://github.com/obhasashare2024-namo) (Project Lead & Maintainer)**: Architecture direction, hardware quantization pipelines (`W4A4` / `INT8 ConvRot`), `sm_61` / `sm_86` kernel verification, and dual-architecture `H3 + LTX-2.5` integration.
+2. **AI Engineering Collaborators — Google Gemini & Anthropic Claude**: Kernel optimization, Rust/NVRTC engineering, strict zero-dequant auditing, and trilingual documentation (`Co-authored-by: Gemini`, `Co-authored-by: Claude`).
+3. **[edge-dit](https://github.com/apiplant/edge-dit) (C++)**: For pioneering edge-device Diffusion Transformer inference, highly innovative weight quantization strategies, and efficient operator design in native C++.
+4. **[h3-rs](https://github.com/apiplant/h3-rs) (`apiplant` / `framp` / `ksnll`)**: For creating the foundational pure-Rust implementation of the MiniMax H3 pipeline, providing full ComfyUI model ecosystem compatibility and rock-solid architectural references.
+5. **[MiniMax AI](https://www.minimaxi.com/)**: For open-sourcing the extraordinary **MiniMax H3 (HyperFlow Flash FL2VA 14B)** model weights, delivering state-of-the-art text/image-to-video capabilities with synchronized stereo audio.
+6. **[llama.cpp & GGML Community](https://github.com/ggerganov/llama.cpp)**: For defining the GGUF container standard and pioneering high-efficiency quantization formats across the AI industry.
 
 ---
 

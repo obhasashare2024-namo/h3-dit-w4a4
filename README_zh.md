@@ -651,12 +651,14 @@ ffmpeg -y -i video.mp4 -i audio.wav -c:v copy -c:a aac -b:a 192k h3_w4a4_1088p_8
 
 ## 致谢与开源传承
 
-本项目的诞生离不开开源社区先驱者的探索，在此致以最崇高的敬意：
+本项目的诞生离不开项目维护者、AI 协同工程师与开源社区先驱者的共同努力，在此致以最诚挚的敬意：
 
-1. **[edge-dit](https://github.com/apiplant/edge-dit) (C++)**：率先在 C++ 原生体系下探索边缘设备 DiT 推理、权重激进量化与算子设计。
-2. **[h3-rs](https://github.com/apiplant/h3-rs) (apiplant / Rust)**：奠定优雅纯粹的 Rust 版 MiniMax H3 流水线基础，提供完备的 ComfyUI 兼容性与架构范式。
-3. **[MiniMax AI](https://www.minimaxi.com/)**：开源卓越的 **MiniMax H3 (HyperFlow Flash FL2VA 14B)** 视频模型权重，带来极致音画同步体验。
-4. **[llama.cpp & GGML 社区](https://github.com/ggerganov/llama.cpp)**：开创 GGUF 容器规范与高效量化工业标准。
+1. **[obhasashare2024-namo](https://github.com/obhasashare2024-namo)（项目发起人与主维护者）**：主导系统架构规划、`W4A4` / `INT8 ConvRot` 量化流水线、`sm_61` / `sm_86` 算子实机验证及 `H3 + LTX-2.5` 双架构统合。
+2. **AI 协同研发贡献者 — Google Gemini & Anthropic Claude**：参与底层 CUDA/NVRTC 算子调优、Rust 内存分层工程、零反量化审计及三语技术文档同步（`Co-authored-by: Gemini`、`Co-authored-by: Claude`）。
+3. **[edge-dit](https://github.com/apiplant/edge-dit) (C++)**：率先在 C++ 原生体系下探索边缘设备 DiT 推理、权重激进量化与算子设计。
+4. **[h3-rs](https://github.com/apiplant/h3-rs) (`apiplant` / `framp` / `ksnll`)**：奠定优雅纯粹的 Rust 版 MiniMax H3 流水线基础，提供完备的 ComfyUI 兼容性与架构范式。
+5. **[MiniMax AI](https://www.minimaxi.com/)**：开源卓越的 **MiniMax H3 (HyperFlow Flash FL2VA 14B)** 视频模型权重，带来极致音画同步体验。
+6. **[llama.cpp & GGML 社区](https://github.com/ggerganov/llama.cpp)**：开创 GGUF 容器规范与高效量化工业标准。
 
 ---
 

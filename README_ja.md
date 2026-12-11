@@ -619,10 +619,14 @@ ffmpeg -y -i video.mp4 -i audio.wav -c:v copy -c:a aac -b:a 192k h3_w4a4_1088p_8
 
 ## 謝辞とコントリビューション
 
-1. **[edge-dit](https://github.com/apiplant/edge-dit) (C++)**：エッジ環境での DiT 推論、革新的な量子化設計を開拓された先駆的研究。
-2. **[h3-rs](https://github.com/apiplant/h3-rs) (apiplant / Rust)**：美しく堅牢な Pure Rust 版 MiniMax H3 実装を提供された基礎開発。
-3. **[MiniMax AI](https://www.minimaxi.com/)**：卓越した **MiniMax H3 (HyperFlow Flash FL2VA 14B)** 重みをオープンソースとして公開された貢献。
-4. **[llama.cpp & GGML コミュニティ](https://github.com/ggerganov/llama.cpp)**：GGUF 標準規格と効率的量子化の標準化を推進された功績。
+本プロジェクトはメンテナー、AI 協働開発者、およびオープンソース先駆者の貢献により成り立っています：
+
+1. **[obhasashare2024-namo](https://github.com/obhasashare2024-namo)（プロジェクトリード & メンテナー）**：全体アーキテクチャ設計、`W4A4` / `INT8 ConvRot` 量子化パイプライン、`sm_61` / `sm_86` 実機検証、および `H3 + LTX-2.5` 統合を主導。
+2. **AI エンジニアリング協働 — Google Gemini & Anthropic Claude**：CUDA/NVRTC カーネル最適化、Rust メモリ階層実装、ゼロ逆量子化監査、および三言語ドキュメント整備（`Co-authored-by: Gemini`, `Co-authored-by: Claude`）。
+3. **[edge-dit](https://github.com/apiplant/edge-dit) (C++)**：エッジ環境での DiT 推論、革新的な量子化設計を開拓された先駆的研究。
+4. **[h3-rs](https://github.com/apiplant/h3-rs) (`apiplant` / `framp` / `ksnll`)**：美しく堅牢な Pure Rust 版 MiniMax H3 実装を提供された基礎開発。
+5. **[MiniMax AI](https://www.minimaxi.com/)**：卓越した **MiniMax H3 (HyperFlow Flash FL2VA 14B)** 重みをオープンソースとして公開された貢献。
+6. **[llama.cpp & GGML コミュニティ](https://github.com/ggerganov/llama.cpp)**：GGUF 標準規格と効率的量子化の標準化を推進された功績。
 
 ---
 
