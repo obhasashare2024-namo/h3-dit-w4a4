@@ -195,7 +195,7 @@ fn dense(f: &Arc<SafeFile>, p: &str, dev: &Device, dt: DType) -> Result<QLinear>
 impl TextEncoder {
     pub fn load(path: &str, dev: &Device, mem: &MemoryConfig) -> Result<Self> {
         let f = SafeFile::open(path)?;
-        let dtype = DType::BF16;
+        let dtype = if crate::attn8::arch_of_device(dev).map(|(_, cc)| cc < 80).unwrap_or(false) { DType::F32 } else { DType::BF16 };
         let n_layers = (0..).take_while(|i| f.has(&format!("model.layers.{i}.input_layernorm.weight"))).count();
         if n_layers == 0 {
             bail!("{path} is not a Qwen3-VL text encoder");
@@ -291,16 +291,43 @@ impl TextEncoder {
         })
     }
 
-    /// int8 embedding rows gathered straight from the mmapped table.
+    /// int8 (or unquantized BF16/F16/F32) embedding rows gathered straight from the mmapped table.
     fn embed(&self, ids: &[u32]) -> Result<Tensor> {
         let q = self.file.bytes("model.embed_tokens.weight")?;
-        let s = self.file.bytes("model.embed_tokens.weight_scale")?;
         let h = self.hidden;
         let mut out = Vec::with_capacity(ids.len() * h);
-        for &id in ids {
-            let id = id as usize;
-            let scale = f32::from_le_bytes(s[id * 4..id * 4 + 4].try_into()?);
-            out.extend(q[id * h..(id + 1) * h].iter().map(|b| (*b as i8) as f32 * scale));
+        if let Ok(s) = self.file.bytes("model.embed_tokens.weight_scale") {
+            for &id in ids {
+                let id = id as usize;
+                let scale = f32::from_le_bytes(s[id * 4..id * 4 + 4].try_into()?);
+                out.extend(q[id * h..(id + 1) * h].iter().map(|b| (*b as i8) as f32 * scale));
+            }
+        } else {
+            let info = self.file.info("model.embed_tokens.weight")?;
+            let dt = crate::weights::SafeFile::storage_dtype(&info.dtype)?;
+            let bpe = dt.size_in_bytes();
+            for &id in ids {
+                let id = id as usize;
+                let row = &q[id * h * bpe..(id + 1) * h * bpe];
+                match dt {
+                    DType::BF16 => {
+                        for ch in row.chunks_exact(2) {
+                            out.push(half::bf16::from_bits(u16::from_le_bytes([ch[0], ch[1]])).to_f32());
+                        }
+                    }
+                    DType::F16 => {
+                        for ch in row.chunks_exact(2) {
+                            out.push(half::f16::from_bits(u16::from_le_bytes([ch[0], ch[1]])).to_f32());
+                        }
+                    }
+                    DType::F32 => {
+                        for ch in row.chunks_exact(4) {
+                            out.push(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+                        }
+                    }
+                    _ => anyhow::bail!("unsupported embed_tokens dtype {dt:?}"),
+                }
+            }
         }
         Ok(Tensor::from_vec(out, (ids.len(), h), &self.dev)?)
     }
