@@ -1228,7 +1228,8 @@ pub fn generate(&mut self, req: &Request) -> Result<()> {
                     let nv = gen.randn_tensor(&vshape, dev)?;
                     let na = gen.randn_tensor(&[1, 32, 2, audio_t], dev)?;
                     let xv = ((&nv * sig[0])? + (&zv_up * (1.0 - sig[0]))?)?;
-                    let xa = ((na * sig[0])? + (&first_pass.denoised_a * (1.0 - sig[0]))?)?;
+                    let sig_a0 = if effective_sampler == sampling::Sampler::Euler { crate::dit::time_shift_sigma(sig[0], req.shift_video, req.shift_audio) } else { sig[0] };
+                    let xa = ((na * sig_a0)? + (&first_pass.denoised_a * (1.0 - sig_a0))?)?;
                     let inpaint = match source_video.as_ref().and_then(|(_, f)| f.as_ref()) {
                         Some(s) => Some(Inpaint::new(&s.masks, &s.latent, src_audio.as_ref(), &nv, req.shift_video, req.shift_audio, dev)?),
                         None => None,

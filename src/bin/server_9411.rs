@@ -705,7 +705,7 @@ fn worker_loop(
                     } else {
                         context
                     };
-                    let mu = if shifts[0] > 0.0 { shifts[0] as f64 } else { ltx.cfg.flow_shift };
+                    let mu = if shifts[0] > 0.0 && shifts[0] < 6.0 { shifts[0] as f64 } else { ltx.cfg.flow_shift };
                     let sigmas = h3_rs::dit_ltx25::flux_time_shift_sigmas(mu, req.steps);
                     let ff_opt = keyframes.first().and_then(|k| k.video.as_ref());
                     let vid_data = vid_lat.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
