@@ -1158,7 +1158,7 @@ pub fn generate(&mut self, req: &Request) -> Result<()> {
         dit.set_resident(keep)?;
         crate::kernels::trim_pool();
     }
-    let effective_sampler = if dit.endpoint_time_embedder.is_some() { sampling::Sampler::Euler } else { req.sampler };
+    let effective_sampler = if dit.endpoint_time_embedder.is_some() || req.steps <= 8 { sampling::Sampler::Euler } else { req.sampler };
     let mut attempt = 0;
     let first_pass = loop {
         attempt += 1;
