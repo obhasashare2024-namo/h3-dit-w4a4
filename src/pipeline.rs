@@ -1087,7 +1087,7 @@ pub fn generate(&mut self, req: &Request) -> Result<()> {
         }
         None => {}
     }
-    let sigmas = sampling::simple_sigmas(req.shift_video, req.steps);
+    let sigmas = if req.steps == 6 && dit.hyperflow_sigmas.is_some() { dit.hyperflow_sigmas.clone().unwrap() } else { sampling::simple_sigmas(req.shift_video, req.steps) };
     // steps sampled at the first size
     let split = match &req.upscale {
         Some(u) => ((req.steps as f64 * u.split).round() as usize).clamp(1, req.steps - 1),
@@ -1158,10 +1158,11 @@ pub fn generate(&mut self, req: &Request) -> Result<()> {
         dit.set_resident(keep)?;
         crate::kernels::trim_pool();
     }
+    let effective_sampler = if dit.endpoint_time_embedder.is_some() { sampling::Sampler::Euler } else { req.sampler };
     let mut attempt = 0;
     let first_pass = loop {
         attempt += 1;
-        match sampling::sample_denoised(&*dit, &run, xv.clone(), xa.clone(), &sigmas[..=split], req.sampler, inpaint.as_ref(), |i, _| step_log(i, &mut last)) {
+        match sampling::sample_denoised(&*dit, &run, xv.clone(), xa.clone(), &sigmas[..=split], effective_sampler, inpaint.as_ref(), |i, _| step_log(i, &mut last)) {
             Ok(s) => break s,
             Err(e) if keep > 0 && attempt < 6 && is_oom(&e) => {
                 keep = keep.saturating_sub(keep.div_ceil(4).max(4));
@@ -1232,7 +1233,7 @@ pub fn generate(&mut self, req: &Request) -> Result<()> {
                     };
                     progress::count(Stage::Sampling, split, req.steps);
                     last = Instant::now();
-                    sampling::sample(&*dit, &run, xv, xa, sig, req.sampler, inpaint.as_ref(), |i, _| step_log(split + i, &mut last))
+                    sampling::sample(&*dit, &run, xv, xa, sig, effective_sampler, inpaint.as_ref(), |i, _| step_log(split + i, &mut last))
                 })();
                 match r {
                     Ok(o) => break o,
@@ -1258,7 +1259,7 @@ pub fn generate(&mut self, req: &Request) -> Result<()> {
     let audio_scale = dit.audio_scale();
     log::info(&format!("sampling done in {:.1}s", t2.elapsed().as_secs_f64()));
     self.release("dit");
-    let za = (za / audio_scale)?; // carried -> own audio latent
+    let za = if effective_sampler == sampling::Sampler::Euler { za } else { (za / audio_scale)? }; // Euler steps audio natively without audio_scale
 
     if let Some(p) = &req.save_latents {
         save_latents(p, &zv, &za)?;
