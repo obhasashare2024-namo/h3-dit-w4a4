@@ -716,6 +716,7 @@ pub fn generate(&mut self, req: &Request) -> Result<()> {
     let (frame_count, latent_t, audio_t) = temporal_shape(req.length);
     // Even with every DiT block streamed from RAM, one forward over the delivered canvas keeps its activations in VRAM.
     // Refuse up front what can't fit rather than after the first pass has spent its minutes.
+    if !std::env::var("H3_SKIP_VRAM_PREFLIGHT").map(|v| v == "1").unwrap_or(false) {
     if let Ok((_, total)) = vram_info() {
         let tokens = latent_t * (fh / 32) * (fw / 32);
         let need = dit_activation_bytes(tokens) + (1 << 30);
@@ -727,6 +728,7 @@ pub fn generate(&mut self, req: &Request) -> Result<()> {
                 total as f64 / 1e9
             );
         }
+    }
     }
     progress::check()?;
     progress::stage(Stage::Encoding);
