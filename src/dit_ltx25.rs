@@ -1518,9 +1518,23 @@ impl Ltx25Dit {
     pub fn sample_av<F: FnMut(usize, usize) -> Result<()>>(
         &self,
         proc_ctx: &Tensor,
+        v_lat: Tensor,
+        a_lat: Tensor,
+        ff_lat: Option<&Tensor>,
+        sigmas: &[f64],
+        fps: f64,
+        on_step: F,
+    ) -> Result<(Tensor, Tensor)> {
+        self.sample_av_ex(proc_ctx, v_lat, a_lat, ff_lat, None, sigmas, fps, on_step)
+    }
+
+    pub fn sample_av_ex<F: FnMut(usize, usize) -> Result<()>>(
+        &self,
+        proc_ctx: &Tensor,
         mut v_lat: Tensor,
         mut a_lat: Tensor,
         ff_lat: Option<&Tensor>,
+        lf_lat: Option<&Tensor>,
         sigmas: &[f64],
         fps: f64,
         mut on_step: F,
@@ -1540,6 +1554,13 @@ impl Ltx25Dit {
                     v_lat = Tensor::cat(&[ff, &rest], 2)?;
                 } else {
                     v_lat = ff.clone();
+                }
+            }
+            if let Some(lf) = lf_lat {
+                if f_lat > 1 {
+                    v_sigmas[f_lat - 1] = 0.0;
+                    let head = v_lat.narrow(2, 0, f_lat - 1)?;
+                    v_lat = Tensor::cat(&[&head, lf], 2)?;
                 }
             }
             let (out_v, out_a) = self.forward_step(
@@ -1563,6 +1584,12 @@ impl Ltx25Dit {
             } else {
                 next_v
             };
+            if let Some(lf) = lf_lat {
+                if f_lat > 1 {
+                    let head = v_lat.narrow(2, 0, f_lat - 1)?;
+                    v_lat = Tensor::cat(&[&head, lf], 2)?;
+                }
+            }
             if a_lat.dim(2)? > 0 {
                 a_lat = (&a_lat + (&out_a * dt)?)?;
             }

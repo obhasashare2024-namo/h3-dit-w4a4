@@ -708,6 +708,7 @@ fn worker_loop(
                     let mu = if shifts[0] > 0.0 && shifts[0] < 6.0 { shifts[0] as f64 } else { ltx.cfg.flow_shift };
                     let sigmas = h3_rs::dit_ltx25::flux_time_shift_sigmas(mu, req.steps);
                     let ff_opt = keyframes.first().and_then(|k| k.video.as_ref());
+                    let lf_opt = if keyframes.len() > 1 { keyframes.last().and_then(|k| k.video.as_ref()) } else { None };
                     let vid_data = vid_lat.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
                     let (xv, xa) = if vid_data.iter().all(|&x| x == 0.0) {
                         let mut gen = h3_rs::rng::TorchGen::new(req.seed);
@@ -718,7 +719,7 @@ fn worker_loop(
                         (vid_lat, aud_lat)
                     };
                     let mut last_t = Instant::now();
-                    ltx.sample_av(&proc_ctx, xv, xa, ff_opt, &sigmas, 24.0, |step, total| {
+                    ltx.sample_av_ex(&proc_ctx, xv, xa, ff_opt, lf_opt, &sigmas, 24.0, |step, total| {
                         let step_ms = last_t.elapsed().as_secs_f64() * 1000.0;
                         println!("[server_9411/Ltx25] Step {}/{} done in {:.2}ms", step + 1, total, step_ms);
                         last_t = Instant::now();
