@@ -226,6 +226,10 @@ enum Cmd {
         /// Also save the sampled latents (safetensors) for `h3 decode` / `h3 upscale`.
         #[arg(long)]
         save_latents: Option<String>,
+        /// Directory for persistent intermediate files (DiT latents, EDL JSON, video-only MP4, audio WAV).
+        /// Also readable from env `H3_INTERMEDIATE_DIR`. Defaults to `<output_parent>/intermediates`.
+        #[arg(long, env = "H3_INTERMEDIATE_DIR")]
+        intermediate_dir: Option<String>,
         #[arg(long, default_value_t = 18)]
         crf: u32,
         #[command(flatten)]
@@ -383,6 +387,7 @@ fn main() -> Result<()> {
             upscale_split,
             output,
             save_latents,
+            intermediate_dir,
             crf,
             models,
             mem,
@@ -470,6 +475,7 @@ fn main() -> Result<()> {
                 upscale: upscale.map(|scale| pipeline::Upscale { scale, split: upscale_split }),
                 output,
                 save_latents,
+                intermediate_dir,
                 crf,
             };
             pipeline::generate(&req, &paths, &memc, &dev)?;

@@ -231,6 +231,87 @@ pub fn write_mp4(path: &str, frames: &Tensor, fps: f64, audio: Option<(&Tensor, 
     Ok(())
 }
 
+/// Write video-only frames `[T, 3, H, W]` (f32 in [0, 1]) and optional stereo audio to separate
+/// intermediate files first, then mux them via stream-copy into `path` (keeping intermediates intact).
+pub fn write_mp4_staged(
+    path: &str,
+    frames: &Tensor,
+    fps: f64,
+    audio: Option<(&Tensor, u32)>,
+    crf: u32,
+    video_tmp_path: &str,
+    audio_wav_path: Option<&str>,
+) -> Result<()> {
+    let (t, c, h, w) = frames.dims4()?;
+    if c != 3 {
+        bail!("expected RGB frames");
+    }
+    if let Some(parent) = std::path::Path::new(video_tmp_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    // Step 1: persist standalone audio WAV before video encoding
+    let kept_wav = match (audio_wav_path, audio) {
+        (Some(wp), Some((a, sr))) => {
+            if let Some(parent) = std::path::Path::new(wp).parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            write_wav(wp, a, sr)?;
+            Some(wp.to_string())
+        }
+        _ => None,
+    };
+    // Step 2: encode standalone video-only MP4 (never loses decoded frames on mux failure)
+    let mut vcmd = Command::new("ffmpeg");
+    vcmd.args([
+        "-y", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgb24",
+        "-s", &format!("{w}x{h}"),
+        "-r", &fps.to_string(),
+        "-i", "-",
+        "-an",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-crf", &crf.to_string(), "-preset", "medium",
+        "-movflags", "+faststart",
+        video_tmp_path,
+    ]);
+    let mut child = vcmd.stdin(Stdio::piped()).spawn().context("running ffmpeg (video-only stage)")?;
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let hwc = frames.to_dtype(DType::F32)?.permute((0, 2, 3, 1))?.contiguous()?;
+        for i in 0..t {
+            let f: Vec<u8> = hwc.get(i)?.flatten_all()?.to_vec1::<f32>()?.into_iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect();
+            stdin.write_all(&f)?;
+        }
+    }
+    let vst = child.wait()?;
+    if !vst.success() {
+        bail!("ffmpeg video-only stage failed with {vst} (audio preserved at {:?})", kept_wav);
+    }
+    // Step 3: fast stream-copy mux into final output path
+    let mut mcmd = Command::new("ffmpeg");
+    mcmd.args(["-y", "-loglevel", "error", "-i", video_tmp_path]);
+    if let Some(wp) = &kept_wav {
+        mcmd.args(["-i", wp, "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-map", "0:v:0", "-map", "1:a:0"]);
+    } else {
+        mcmd.args(["-c:v", "copy"]);
+    }
+    mcmd.args(["-movflags", "+faststart", path]);
+    let mst = mcmd.status().context("running ffmpeg (final mux stage)")?;
+    if !mst.success() {
+        bail!("ffmpeg final mux failed with {mst} (intermediates preserved: video={video_tmp_path}, audio={kept_wav:?})");
+    }
+    Ok(())
+}
+
 /// Probe a media file's video size with ffprobe.
 pub fn video_size(path: &str) -> Result<(usize, usize)> {
     let out = Command::new("ffprobe")

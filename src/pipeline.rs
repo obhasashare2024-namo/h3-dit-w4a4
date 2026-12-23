@@ -243,6 +243,9 @@ pub struct Request {
     pub upscale: Option<Upscale>,
     pub output: String,
     pub save_latents: Option<String>,
+    /// Directory for persistent intermediate artifacts (DiT latents, EDL JSON, video-only MP4, WAV).
+    /// Overridable via `--intermediate-dir` or env `H3_INTERMEDIATE_DIR`; defaults to `<output_parent>/intermediates`.
+    pub intermediate_dir: Option<String>,
     pub crf: u32,
 }
 
@@ -365,9 +368,72 @@ impl Default for Request {
             upscale: None,
             output: "h3_output.mp4".into(),
             save_latents: None,
+            intermediate_dir: None,
             crf: 18,
         }
     }
+}
+
+/// Ensure `output` carries a standard video container extension (`.mp4` appended if missing).
+pub fn normalize_output_path(output: &str) -> String {
+    let lower = output.to_lowercase();
+    for ext in [".mp4", ".mkv", ".mov", ".webm"] {
+        if lower.ends_with(ext) {
+            return output.to_string();
+        }
+    }
+    let fixed = format!("{output}.mp4");
+    log::warn(&format!("output path {output:?} has no video extension; auto-appended .mp4 -> {fixed}"));
+    fixed
+}
+
+/// Resolve the directory used to persist intermediate DiT latents, EDL JSON, audio WAV, and video-only MP4.
+/// Precedence: `req.intermediate_dir` -> env `H3_INTERMEDIATE_DIR` -> `<output_parent>/intermediates`.
+/// Set `H3_NO_SAVE_INTERMEDIATES=1` to opt out (still keeps `normalize_output_path` protection).
+pub fn resolve_intermediate_dir(req_dir: Option<&str>, out_path: &str) -> Option<PathBuf> {
+    if std::env::var("H3_NO_SAVE_INTERMEDIATES").ok().as_deref() == Some("1") {
+        return None;
+    }
+    if let Some(d) = req_dir.filter(|s| !s.trim().is_empty()) {
+        return Some(PathBuf::from(d));
+    }
+    if let Ok(d) = std::env::var("H3_INTERMEDIATE_DIR") {
+        if !d.trim().is_empty() {
+            return Some(PathBuf::from(d));
+        }
+    }
+    let p = Path::new(out_path);
+    let parent = match p.parent() {
+        Some(par) if !par.as_os_str().is_empty() => par,
+        _ => Path::new("."),
+    };
+    Some(parent.join("intermediates"))
+}
+
+fn output_stem(out_path: &str) -> String {
+    Path::new(out_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("h3_output")
+        .to_string()
+}
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn write_edl_json(path: &Path, edl: &serde_json::Value) -> Result<()> {
+    if let Some(par) = path.parent() {
+        if !par.as_os_str().is_empty() {
+            std::fs::create_dir_all(par)?;
+        }
+    }
+    std::fs::write(path, serde_json::to_vec_pretty(edl)?)?;
+    Ok(())
 }
 
 pub fn align_frame_count(mut n: usize) -> usize {
@@ -677,6 +743,19 @@ pub fn generate(&mut self, req: &Request) -> Result<()> {
     }
     let dev = &self.dev.clone();
     let t_start = Instant::now();
+    // Pre-flight output path normalization & intermediate dir creation BEFORE any heavy DiT work!
+    let final_output = normalize_output_path(&req.output);
+    if let Some(par) = Path::new(&final_output).parent() {
+        if !par.as_os_str().is_empty() {
+            std::fs::create_dir_all(par).with_context(|| format!("creating output dir {}", par.display()))?;
+        }
+    }
+    let inter_dir = resolve_intermediate_dir(req.intermediate_dir.as_deref(), &final_output);
+    let stem = output_stem(&final_output);
+    if let Some(dir) = &inter_dir {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating intermediate dir {}", dir.display()))?;
+        log::info(&format!("intermediates dir: {}", dir.display()));
+    }
     let first = req.first_frame.as_deref().map(media::load_image).transpose()?;
     let last = req.last_frame.as_deref().map(media::load_image).transpose()?;
     let src_aspect = first.as_ref().or(last.as_ref()).map(|i| (i.dim(1).unwrap() as f64, i.dim(0).unwrap() as f64)).or(req.aspect);
@@ -1264,13 +1343,79 @@ pub fn generate(&mut self, req: &Request) -> Result<()> {
     self.release("dit");
     let za = if effective_sampler == sampling::Sampler::Euler { za } else { (za / audio_scale)? }; // Euler steps audio natively without audio_scale
 
+    let sampling_secs = t2.elapsed().as_secs_f64();
+    let mut latent_saved_path: Option<String> = None;
     if let Some(p) = &req.save_latents {
+        if let Some(par) = Path::new(p).parent() {
+            if !par.as_os_str().is_empty() {
+                std::fs::create_dir_all(par)?;
+            }
+        }
         save_latents(p, &zv, &za)?;
         log::info(&format!("latents saved to {p}"));
+        latent_saved_path = Some(p.clone());
+    } else if let Some(dir) = &inter_dir {
+        let lp = dir.join(format!("{stem}.latents.safetensors"));
+        let lp_s = lp.display().to_string();
+        save_latents(&lp_s, &zv, &za)?;
+        log::info(&format!("DiT latents saved to {lp_s}"));
+        latent_saved_path = Some(lp_s);
     }
 
-    self.decode_and_write(&zv, &za, frame_count, &req.output, req.crf)?;
-    log::info(&format!("done in {:.1}s -> {}", t_start.elapsed().as_secs_f64(), req.output));
+    let edl_path = inter_dir.as_ref().map(|d| d.join(format!("{stem}.edl.json")));
+    let staged_video_path = inter_dir.as_ref().map(|d| d.join(format!("{stem}.video.mp4")).display().to_string());
+    let staged_audio_path = inter_dir.as_ref().map(|d| d.join(format!("{stem}.audio.wav")).display().to_string());
+    let mut edl = serde_json::json!({
+        "schema": "h3-edl-v1",
+        "status": "sampled",
+        "created_unix_s": unix_secs(),
+        "output_path": final_output,
+        "intermediate_dir": inter_dir.as_ref().map(|d| d.display().to_string()),
+        "latent_path": latent_saved_path,
+        "video_tmp_path": staged_video_path,
+        "audio_path": staged_audio_path,
+        "prompt": req.prompt,
+        "width": fw,
+        "height": fh,
+        "frames": frame_count,
+        "fps": FPS,
+        "steps": req.steps,
+        "seed": req.seed,
+        "sampler": format!("{effective_sampler:?}"),
+        "shift_video": req.shift_video,
+        "shift_audio": req.shift_audio,
+        "crf": req.crf,
+        "first_frame": req.first_frame,
+        "last_frame": req.last_frame,
+        "guides": req.guides.iter().map(|g| serde_json::json!({
+            "path": g.path, "frame": g.frame, "kind": format!("{:?}", g.kind)
+        })).collect::<Vec<_>>(),
+        "models": {
+            "dit": self.paths.dit.display().to_string(),
+            "text_encoder": self.paths.text_encoder.display().to_string(),
+            "video_vae": self.paths.video_vae.display().to_string(),
+            "audio_vae": self.paths.audio_vae.display().to_string(),
+        },
+        "sampling_secs": sampling_secs,
+    });
+    if let Some(ep) = &edl_path {
+        write_edl_json(ep, &edl)?;
+        log::info(&format!("EDL saved to {}", ep.display()));
+    }
+
+    self.decode_and_write_staged(
+        &zv, &za, frame_count, &final_output, req.crf,
+        staged_video_path.as_deref(),
+        staged_audio_path.as_deref(),
+    )?;
+    let total_secs = t_start.elapsed().as_secs_f64();
+    if let Some(ep) = &edl_path {
+        edl["status"] = serde_json::json!("completed");
+        edl["total_secs"] = serde_json::json!(total_secs);
+        edl["completed_unix_s"] = serde_json::json!(unix_secs());
+        let _ = write_edl_json(ep, &edl);
+    }
+    log::info(&format!("done in {:.1}s -> {final_output}", total_secs));
     Ok(())
 }
 
@@ -1402,8 +1547,22 @@ pub fn refine(&mut self, req: &Refine, zv: &Tensor, za: Option<&Tensor>) -> Resu
     Ok((xv, (xa / audio_scale)?))
 }
 
-/// Decode latents and mux them into an MP4.
+/// Decode latents and mux them into an MP4 (legacy direct path).
 pub fn decode_and_write(&mut self, zv: &Tensor, za: &Tensor, frame_count: usize, out: &str, crf: u32) -> Result<()> {
+    self.decode_and_write_staged(zv, za, frame_count, out, crf, None, None)
+}
+
+/// Decode latents and write standalone video-only MP4 + standalone audio WAV before final stream-copy mux.
+pub fn decode_and_write_staged(
+    &mut self,
+    zv: &Tensor,
+    za: &Tensor,
+    frame_count: usize,
+    out: &str,
+    crf: u32,
+    video_tmp_path: Option<&str>,
+    audio_wav_path: Option<&str>,
+) -> Result<()> {
     let parallel = self.mem.audio_vae_device.eq_ignore_ascii_case("cpu")
         && !self.mem.video_vae_device.eq_ignore_ascii_case("cpu");
 
@@ -1462,7 +1621,11 @@ pub fn decode_and_write(&mut self, zv: &Tensor, za: &Tensor, frame_count: usize,
         wave.dim(1)? as f64 / sr as f64,
         audio_secs
     ));
-    media::write_mp4(out, &frames, FPS as f64, Some((&wave, sr)), crf)?;
+    if let Some(vp) = video_tmp_path {
+        media::write_mp4_staged(out, &frames, FPS as f64, Some((&wave, sr)), crf, vp, audio_wav_path)?;
+    } else {
+        media::write_mp4(out, &frames, FPS as f64, Some((&wave, sr)), crf)?;
+    }
     if out.ends_with(".mp4") {
         let _ = media::write_wav(&out.replace(".mp4", ".wav"), &wave, sr);
     }
@@ -1585,5 +1748,32 @@ mod tests {
         assert_eq!(percent_to_sigma(1.0, 12.0), 0.0);
         // halfway through the schedule sits at the shifted 0.5
         assert!((percent_to_sigma(0.5, 12.0) - 12.0 * 0.5 / (1.0 + 11.0 * 0.5)).abs() < 1e-12);
+    }
+}
+
+#[cfg(test)]
+mod intermediate_tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_output_path() {
+        assert_eq!(normalize_output_path("/mnt/R2D/out/foo"), "/mnt/R2D/out/foo.mp4");
+        assert_eq!(normalize_output_path("/mnt/R2D/out/foo.mp4"), "/mnt/R2D/out/foo.mp4");
+        assert_eq!(normalize_output_path("/mnt/R2D/out/foo.MKV"), "/mnt/R2D/out/foo.MKV");
+    }
+
+    #[test]
+    fn test_resolve_intermediate_dir_precedence() {
+        std::env::remove_var("H3_NO_SAVE_INTERMEDIATES");
+        std::env::remove_var("H3_INTERMEDIATE_DIR");
+        assert_eq!(
+            resolve_intermediate_dir(Some("/tmp/custom_edl"), "/mnt/R2D/out/a.mp4"),
+            Some(PathBuf::from("/tmp/custom_edl"))
+        );
+        assert_eq!(
+            resolve_intermediate_dir(None, "/mnt/R2D/out/a.mp4"),
+            Some(PathBuf::from("/mnt/R2D/out/intermediates"))
+        );
+        assert_eq!(output_stem("/mnt/R2D/out/a.mp4"), "a");
     }
 }

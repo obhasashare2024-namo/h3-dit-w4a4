@@ -307,6 +307,7 @@ fn to_request(g: GenRequest, d: &Defaults, dir: &std::path::Path) -> Result<Requ
         upscale: g.upscale.filter(|s| *s != 0.0 && *s != 1.0).map(|scale| Upscale { scale, split: g.upscale_split.unwrap_or(0.5) }),
         output: dir.join("out.mp4").display().to_string(),
         save_latents: None,
+        intermediate_dir: None,
         crf: g.crf.unwrap_or(18),
     })
 }
