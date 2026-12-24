@@ -225,7 +225,12 @@ impl Magi2DitEngine {
             seg_bytes * 3,
         )?;
         let mlp_chunk = 1024usize.min(s_tot);
-        let pair_bytes = (s_tot * HIDDEN_SIZE * 4).max(seg_bytes * 2);
+        let single_seg = s_tot == max_seg;
+        let pair_bytes = if cfg.attn_mode == AttnMode::Dp4a && single_seg {
+            (s_tot * HIDDEN_SIZE * 4).max(seg_bytes)
+        } else {
+            (s_tot * HIDDEN_SIZE * 4).max(seg_bytes * 2)
+        };
 
         let eng = Self {
             d_s: DevBuf::alloc(s_tot * STREAM_DIM * 4)?,
@@ -235,11 +240,24 @@ impl Magi2DitEngine {
             d_branch: DevBuf::alloc(s_tot * HIDDEN_SIZE * 4)?,
             d_shared_out: DevBuf::alloc(pair_bytes)?,
             d_g: DevBuf::alloc(max_seg * NUM_HEADS_Q * 4)?,
-            d_scores: DevBuf::alloc(cfg.attn_tile_q * cfg.attn_tile_k * 4)?,
+            d_scores: DevBuf::alloc(if cfg.attn_mode == AttnMode::Dp4a { 16 } else { cfg.attn_tile_q * cfg.attn_tile_k * 4 })?,
             d_m_arr: DevBuf::alloc(cfg.attn_tile_q * 4)?,
             d_l_arr: DevBuf::alloc(cfg.attn_tile_q * 4)?,
             d_acc: DevBuf::alloc(cfg.attn_tile_q * HEAD_DIM * 4)?,
-            d_w_deq: DevBuf::alloc(16384 * 3072 * 4)?,
+            d_w_deq: DevBuf::alloc({
+                let base = 16384usize * 3072 * 4;
+                if cfg.attn_mode == AttnMode::Dp4a {
+                    let al = |x: usize| (x + 255) & !255;
+                    let s_pad = (max_seg + 63) & !63;
+                    let nbc = max_seg.div_ceil(64);
+                    let dp = al(NUM_HEADS_Q * s_pad * HEAD_DIM) * 2
+                        + al(NUM_HEADS_Q * nbc * HEAD_DIM * 64)
+                        + al(NUM_HEADS_Q * max_seg * 4) * 4
+                        + al(NUM_HEADS_Q * nbc * HEAD_DIM * 4)
+                        + al(NUM_HEADS_Q * HEAD_DIM * 4) + 1024;
+                    base.max(dp)
+                } else { base }
+            })?,
             d_mlp_up: DevBuf::alloc(mlp_chunk * 16384 * 4)?,
             d_mlp_act: DevBuf::alloc(mlp_chunk * 8192 * 4)?,
             mlp_chunk,
@@ -492,13 +510,14 @@ impl Magi2DitEngine {
     fn attention_varlen(&self, l_idx: usize, l: &LayerGpuWeights, layout: &GlobalLayout) -> Result<()> {
         // Non-overlapping aliased scratch slots (each seg_bytes):
         let sb = self.seg_bytes as u64;
-        let s0 = self.d_norm.ptr;               // seg_in / q / oh / gated
-        let s1 = self.d_norm.ptr + sb;          // seg_norm / k
-        let s2 = self.d_shared_out.ptr;         // v / seg_out
-        let s3 = self.d_shared_out.ptr + sb;    // tmp
-        let s4 = self.moe_ws.d_wdf32.ptr;       // qkv[0] / qh
-        let s5 = self.moe_ws.d_wdf32.ptr + sb;  // qkv[1] / kh
-        let s6 = self.moe_ws.d_wdf32.ptr + sb * 2; // qkv[2] / vh
+        let dp4a = self.cfg.attn_mode == AttnMode::Dp4a && layout.segs.len() == 1;
+        let s0 = self.d_norm.ptr;                                             // seg_in / q / gated
+        let s1 = if dp4a { self.d_shared_out.ptr } else { self.d_norm.ptr + sb }; // seg_norm / k
+        let s2 = if dp4a { self.d_branch.ptr } else { self.d_shared_out.ptr };    // v (safe: d_branch overwritten at end)
+        let s3 = if dp4a { self.moe_ws.d_wdf32.ptr } else { self.d_shared_out.ptr + sb }; // tmp / O (safe: after split_qkv)
+        let s4 = self.moe_ws.d_wdf32.ptr;                                     // qkv[0] / qh
+        let s5 = self.moe_ws.d_wdf32.ptr + sb;                                // qkv[1] / kh
+        let s6 = self.moe_ws.d_wdf32.ptr + sb * 2;                            // qkv[2] / vh
 
         let nm = l.attn_num_mod;
         let ro_half = layout.ro_half;
@@ -710,8 +729,9 @@ impl Magi2DitEngine {
                 let mut p: [*mut c_void; 5] = [&mut po as *mut _ as *mut c_void, &mut pg as *mut _ as *mut c_void, &mut sn as *mut _ as *mut c_void, &mut hn as *mut _ as *mut c_void, &mut dn as *mut _ as *mut c_void];
                 unsafe { launch_on_stream(&self.bk.sigmoid_mul_gate_f32, (tot.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, self.stream.0, &mut p)?; }
             }
-            self.lin_opt(l_idx, &l.linear_proj, s0, s2, &seg.mod_meta)?;
-            let mut ps = s2; let mut pm = seg.d_seg_to_gperm.ptr; let mut pd = self.d_branch.ptr;
+            let s_out = if dp4a { s3 } else { s2 };
+            self.lin_opt(l_idx, &l.linear_proj, s0, s_out, &seg.mod_meta)?;
+            let mut ps = s_out; let mut pm = seg.d_seg_to_gperm.ptr; let mut pd = self.d_branch.ptr;
             let mut si = s as i32; let mut wi = HIDDEN_SIZE as i32;
             let mut psc: [*mut c_void; 5] = [&mut ps as *mut _ as *mut c_void, &mut pm as *mut _ as *mut c_void, &mut pd as *mut _ as *mut c_void, &mut si as *mut _ as *mut c_void, &mut wi as *mut _ as *mut c_void];
             unsafe { launch_on_stream(&self.bk.scatter_rows_f32, (s as u32, 1, 1), (256, 1, 1), 0, self.stream.0, &mut psc)?; }

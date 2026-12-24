@@ -97,13 +97,13 @@ impl Magi2Config {
             Ok(other) => bail!("invalid H3_MAGI2_GATEUP=`{other}` (expected fold|5g)"),
         };
         let attn_mode = match std::env::var("H3_MAGI2_ATTN").as_deref() {
-            Ok("f32") | Err(_) => AttnMode::F32,
-            Ok("dp4a") => AttnMode::Dp4a,
+            Ok("dp4a") | Err(_) => AttnMode::Dp4a,
+            Ok("f32") => AttnMode::F32,
             Ok(other) => bail!("invalid H3_MAGI2_ATTN=`{other}` (expected f32|dp4a)"),
         };
         let linear_mode = match std::env::var("H3_MAGI2_LINEAR").as_deref() {
-            Ok("f32") | Err(_) => LinearMode::F32,
-            Ok("i8") => LinearMode::Int8,
+            Ok("i8") | Err(_) => LinearMode::Int8,
+            Ok("f32") => LinearMode::F32,
             Ok(other) => bail!("invalid H3_MAGI2_LINEAR=`{other}` (expected f32|i8)"),
         };
         let profile = matches!(std::env::var("H3_PROFILE").as_deref(), Ok("1" | "true" | "yes"));

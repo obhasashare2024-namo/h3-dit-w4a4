@@ -124,6 +124,27 @@ fn load_inputs(dir: &Path) -> Result<(Magi2Inputs, Vec<f32>, Vec<f32>, InputsMet
     Ok((inp, lat_v, lat_a, meta))
 }
 
+
+fn split_pack_seg(pack: &StepPack, seg_idx: usize) -> StepPack {
+    let start = pack.meta.cu_seqlens[seg_idx];
+    let end = pack.meta.cu_seqlens[seg_idx + 1];
+    let s_seg = end - start;
+    let rd = pack.meta.rope_dim;
+    let td = pack.meta.time_dim;
+    StepPack {
+        meta: h3_rs::models::magi2::dit::StepPackMeta {
+            s_tot: s_seg,
+            cu_seqlens: vec![0, s_seg],
+            rope_dim: rd,
+            time_dim: td,
+        },
+        x_raw: pack.x_raw[start * 5120..end * 5120].to_vec(),
+        mod_map: pack.mod_map[start..end].to_vec(),
+        time_tok: pack.time_tok[start * td..end * td].to_vec(),
+        rope: pack.rope[start * rd..end * rd].to_vec(),
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let cfg = Magi2Config::from_env()?;
@@ -257,14 +278,40 @@ fn main() -> Result<()> {
     let s_tot = sample_pack.meta.s_tot;
     let max_seg = sample_pack.meta.cu_seqlens.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(s_tot);
     let wdown_str = format!("{:?}", cfg.wdown_mode);
-    let mut eng = Magi2DitEngine::load(&cli.model_dir, cfg, s_tot, max_seg)?;
-    let layout = GlobalLayout::build(&sample_pack, &eng.stream)?;
+    let split_cfg = sample_pack.meta.cu_seqlens.len() == 3 && (s_tot > 25_000 || matches!(std::env::var("H3_MAGI2_SPLIT_CFG").as_deref(), Ok("1")));
+    let eng_s_tot = if split_cfg { max_seg } else { s_tot };
+    if split_cfg {
+        println!("[magi2_dit] split_cfg=ON (s_tot={s_tot} -> per-branch max_seg={max_seg} to stay inside 8GB VRAM)");
+    }
+    let mut eng = Magi2DitEngine::load(&cli.model_dir, cfg, eng_s_tot, max_seg)?;
+    let layout_merged = if !split_cfg { Some(GlobalLayout::build(&sample_pack, &eng.stream)?) } else { None };
+    let layout_cond = if split_cfg { Some(GlobalLayout::build(&split_pack_seg(&sample_pack, 0), &eng.stream)?) } else { None };
+    let layout_uncond = if split_cfg { Some(GlobalLayout::build(&split_pack_seg(&sample_pack, 1), &eng.stream)?) } else { None };
 
     let t_run = Instant::now();
     for idx in start_step..cli.steps {
         let t_val = v_sched.timesteps[idx];
         let (pack, sl) = pack_step(&inp, &lat_v, &lat_a, t_val, use_ref);
-        let (out, t) = eng.forward_full(&pack, &layout)?;
+        let (out, t) = if split_cfg {
+            let (oc, tc) = eng.forward_full(&split_pack_seg(&pack, 0), layout_cond.as_ref().unwrap())?;
+            let (ou, tu) = eng.forward_full(&split_pack_seg(&pack, 1), layout_uncond.as_ref().unwrap())?;
+            let mut merged = Vec::with_capacity(oc.len() + ou.len());
+            merged.extend_from_slice(&oc);
+            merged.extend_from_slice(&ou);
+            let comb = h3_rs::models::magi2::dit::StepTiming {
+                total_s: tc.total_s + tu.total_s,
+                mhc_s: tc.mhc_s + tu.mhc_s,
+                attn_s: tc.attn_s + tu.attn_s,
+                dense_mlp_s: tc.dense_mlp_s + tu.dense_mlp_s,
+                moe_pre_shared_s: tc.moe_pre_shared_s + tu.moe_pre_shared_s,
+                moe_routed_s: tc.moe_routed_s + tu.moe_routed_s,
+                moe_merge_s: tc.moe_merge_s + tu.moe_merge_s,
+                peak_vram_mib: tc.peak_vram_mib.max(tu.peak_vram_mib),
+            };
+            (merged, comb)
+        } else {
+            eng.forward_full(&pack, layout_merged.as_ref().unwrap())?
+        };
         let (v_vel, a_vel) = depack_and_cfg(&out, &sl, cli.video_cfg, cli.audio_cfg);
         lat_v = v_sched.step(&v_vel, &lat_v);
         lat_a = a_sched.step(&a_vel, &lat_a);
@@ -305,7 +352,9 @@ fn main() -> Result<()> {
         cli.video_cfg, cli.audio_cfg, &wdown_str, elapsed_s,
     )?;
     // Explicitly drop DiT engine (releasing VRAM + 51.4 GiB pinned slabs) before Stage 3 CPU decode!
-    drop(layout);
+    drop(layout_merged);
+    drop(layout_cond);
+    drop(layout_uncond);
     drop(eng);
     println!("MAGI2_DIT_SAMPLE_OK: elapsed={elapsed_s:.2}s out={} edl={}", out_dir.display(), edl_dir.display());
     if let Some(ref mp4_path) = cli.out_mp4 {
