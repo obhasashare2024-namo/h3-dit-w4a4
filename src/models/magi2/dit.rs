@@ -14,7 +14,7 @@ use crate::backends::magi2_sm61_ffi::{
 };
 use crate::models::magi2::block::{BlockKernels, ModalityMeta};
 use crate::models::magi2::config::{
-    is_moe_layer, Magi2Config, EXPERT_DIM, HEAD_DIM, HIDDEN_SIZE, NUM_HEADS_Q, NUM_LAYERS,
+    is_moe_layer, AttnMode, Magi2Config, EXPERT_DIM, HEAD_DIM, HIDDEN_SIZE, NUM_HEADS_Q, NUM_LAYERS,
     NUM_MOE_HEADS, STREAM_DIM,
 };
 use crate::models::magi2::loader::{read_mem_snapshot, MoePinnedStore};
@@ -258,8 +258,10 @@ impl Magi2DitEngine {
         let (used, tot) = query_vram_mib()?;
         let snap = read_mem_snapshot()?;
         println!(
-            "[magi2-dit] Engine loaded in {:.1}s | VRAM={used:.0}/{tot:.0} MiB | MemAvail={:.2} GiB Shmem={:.2} GiB Swap={}",
+            "[magi2-dit] Engine loaded in {:.1}s | attn={:?} wdown={:?} | VRAM={used:.0}/{tot:.0} MiB | MemAvail={:.2} GiB Shmem={:.2} GiB Swap={}",
             t0.elapsed().as_secs_f64(),
+            eng.cfg.attn_mode,
+            eng.cfg.wdown_mode,
             snap.mem_available_bytes as f64 / (1u64 << 30) as f64,
             snap.shmem_bytes as f64 / (1u64 << 30) as f64,
             snap.swap_total_bytes,
@@ -414,6 +416,107 @@ impl Magi2DitEngine {
                 let mut p: [*mut c_void; 5] = [&mut a as *mut _ as *mut c_void, &mut b as *mut _ as *mut c_void, &mut sn as *mut _ as *mut c_void, &mut hn as *mut _ as *mut c_void, &mut dn as *mut _ as *mut c_void];
                 unsafe { launch_on_stream(&self.bk.shd_to_hsd_f32, (tot.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, self.stream.0, &mut p) }
             };
+            if self.cfg.attn_mode == AttnMode::Dp4a {
+                // Zero extra VRAM: alias DP4A scratch inside idle d_w_deq (192 MiB >> 91.6 MiB needed).
+                // Safe: linear_qkv already finished before split_qkv_f32; linear_proj runs after perm(s3 -> s0).
+                let h = NUM_HEADS_Q;
+                let d = HEAD_DIM;
+                let s_pad = (s + 63) & !63;
+                let num_bc = s.div_ceil(64);
+                let align256 = |x: usize| (x + 255) & !255;
+                let mut off = 0usize;
+                let bump = |off: &mut usize, n: usize| -> u64 {
+                    let cur = *off;
+                    *off += align256(n);
+                    self.d_w_deq.ptr + cur as u64
+                };
+                let d_q8 = bump(&mut off, h * s_pad * d);
+                let d_k8 = bump(&mut off, h * s_pad * d);
+                let d_v8 = bump(&mut off, h * num_bc * d * 64);
+                let d_qs = bump(&mut off, h * s * 4);
+                let d_ks = bump(&mut off, h * s * 4);
+                let d_qbias = bump(&mut off, h * s * 4);
+                let d_lse = bump(&mut off, h * s * 4);
+                let d_vs = bump(&mut off, h * num_bc * d * 4);
+                let d_kmean = bump(&mut off, h * d * 4);
+                if off > self.d_w_deq.bytes {
+                    bail!("d_w_deq too small for dp4a attn scratch: {} > {}", off, self.d_w_deq.bytes);
+                }
+                let qk_blocks = (h * s).div_ceil(8) as u32;
+                let scale_log2 = scale * std::f32::consts::LOG2_E;
+                let (mut b1, mut si, mut hi, mut di, mut sp_i, mut nbc_i) = (1i32, s as i32, h as i32, d as i32, s_pad as i32, num_bc as i32);
+                let (mut sc_v, mut scl2) = (scale, scale_log2);
+                let (mut z_i, mut o_i, mut neg1_ll, mut z_ll) = (0i32, 1i32, -1i64, 0i64);
+                let null_p: u64 = 0;
+
+                // 1. K: inv_perm -> RoPE -> k_mean -> quant_qk(subtract_mean=1, compute_bias=0)
+                perm(s1, seg.mod_meta.d_inv_perm.ptr, s3)?;
+                rope(s3)?;
+                unsafe {
+                    let mut pk = s3; let mut pkm = d_kmean;
+                    let mut p: [*mut c_void; 6] = [&mut pk as *mut _ as *mut c_void, &mut pkm as *mut _ as *mut c_void, &mut b1 as *mut _ as *mut c_void, &mut si as *mut _ as *mut c_void, &mut hi as *mut _ as *mut c_void, &mut di as *mut _ as *mut c_void];
+                    launch_on_stream(&self.bk.fa_k_mean_bshd, ((h * d) as u32, 1, 1), (256, 1, 1), 0, self.stream.0, &mut p)?;
+                    let mut pk8 = d_k8; let mut pks = d_ks; let mut pqb = null_p;
+                    let mut pq: [*mut c_void; 14] = [
+                        &mut pk as *mut _ as *mut c_void, &mut pkm as *mut _ as *mut c_void,
+                        &mut pk8 as *mut _ as *mut c_void, &mut pks as *mut _ as *mut c_void, &mut pqb as *mut _ as *mut c_void,
+                        &mut b1 as *mut _ as *mut c_void, &mut si as *mut _ as *mut c_void, &mut hi as *mut _ as *mut c_void, &mut hi as *mut _ as *mut c_void,
+                        &mut di as *mut _ as *mut c_void, &mut sp_i as *mut _ as *mut c_void,
+                        &mut o_i as *mut _ as *mut c_void, &mut z_i as *mut _ as *mut c_void, &mut sc_v as *mut _ as *mut c_void,
+                    ];
+                    launch_on_stream(&self.bk.fa_quant_qk_bshd, (qk_blocks, 1, 1), (256, 1, 1), 0, self.stream.0, &mut pq)?;
+                }
+                // 2. Q: inv_perm -> RoPE -> quant_qk(subtract_mean=0, compute_bias=1)
+                perm(s0, seg.mod_meta.d_inv_perm.ptr, s3)?;
+                rope(s3)?;
+                unsafe {
+                    let mut pq_in = s3; let mut pkm = d_kmean; let mut pq8 = d_q8; let mut pqs = d_qs; let mut pqb = d_qbias;
+                    let mut pq: [*mut c_void; 14] = [
+                        &mut pq_in as *mut _ as *mut c_void, &mut pkm as *mut _ as *mut c_void,
+                        &mut pq8 as *mut _ as *mut c_void, &mut pqs as *mut _ as *mut c_void, &mut pqb as *mut _ as *mut c_void,
+                        &mut b1 as *mut _ as *mut c_void, &mut si as *mut _ as *mut c_void, &mut hi as *mut _ as *mut c_void, &mut hi as *mut _ as *mut c_void,
+                        &mut di as *mut _ as *mut c_void, &mut sp_i as *mut _ as *mut c_void,
+                        &mut z_i as *mut _ as *mut c_void, &mut o_i as *mut _ as *mut c_void, &mut sc_v as *mut _ as *mut c_void,
+                    ];
+                    launch_on_stream(&self.bk.fa_quant_qk_bshd, (qk_blocks, 1, 1), (256, 1, 1), 0, self.stream.0, &mut pq)?;
+                }
+                // 3. V: inv_perm -> quant_v_tiles64
+                perm(s2, seg.mod_meta.d_inv_perm.ptr, s3)?;
+                unsafe {
+                    let mut pv_in = s3; let mut pv8 = d_v8; let mut pvs = d_vs;
+                    let mut pv: [*mut c_void; 7] = [
+                        &mut pv_in as *mut _ as *mut c_void, &mut pv8 as *mut _ as *mut c_void, &mut pvs as *mut _ as *mut c_void,
+                        &mut b1 as *mut _ as *mut c_void, &mut si as *mut _ as *mut c_void, &mut hi as *mut _ as *mut c_void, &mut nbc_i as *mut _ as *mut c_void,
+                    ];
+                    launch_on_stream(&self.bk.fa_quant_v_tiles64, ((h * num_bc) as u32, 1, 1), (128, 1, 1), 0, self.stream.0, &mut pv)?;
+                }
+                // 4. flash_attn_dp4a_d128 (writes O directly to [S, H, 128] in s3!) + exact LSE sink scaling
+                unsafe {
+                    let mut pq8 = d_q8; let mut pqs = d_qs; let mut pqb = d_qbias;
+                    let mut pk8 = d_k8; let mut pks = d_ks;
+                    let mut pv8 = d_v8; let mut pvs = d_vs;
+                    let mut po = s3; let mut plse = d_lse;
+                    let mut pf: [*mut c_void; 23] = [
+                        &mut pq8 as *mut _ as *mut c_void, &mut pqs as *mut _ as *mut c_void, &mut pqb as *mut _ as *mut c_void,
+                        &mut pk8 as *mut _ as *mut c_void, &mut pks as *mut _ as *mut c_void,
+                        &mut pv8 as *mut _ as *mut c_void, &mut pvs as *mut _ as *mut c_void,
+                        &mut po as *mut _ as *mut c_void, &mut plse as *mut _ as *mut c_void,
+                        &mut b1 as *mut _ as *mut c_void, &mut hi as *mut _ as *mut c_void, &mut hi as *mut _ as *mut c_void,
+                        &mut si as *mut _ as *mut c_void, &mut si as *mut _ as *mut c_void,
+                        &mut sp_i as *mut _ as *mut c_void, &mut sp_i as *mut _ as *mut c_void,
+                        &mut nbc_i as *mut _ as *mut c_void, &mut scl2 as *mut _ as *mut c_void,
+                        &mut z_i as *mut _ as *mut c_void, &mut z_ll as *mut _ as *mut c_void, &mut neg1_ll as *mut _ as *mut c_void,
+                        &mut z_ll as *mut _ as *mut c_void, &mut z_ll as *mut _ as *mut c_void,
+                    ];
+                    launch_on_stream(&self.bk.fa_dp4a_d128, (num_bc as u32, h as u32, 1), (256, 1, 1), 0, self.stream.0, &mut pf)?;
+                    let mut psk = l.sinks.ptr;
+                    let mut psink: [*mut c_void; 5] = [
+                        &mut po as *mut _ as *mut c_void, &mut plse as *mut _ as *mut c_void, &mut psk as *mut _ as *mut c_void,
+                        &mut si as *mut _ as *mut c_void, &mut hi as *mut _ as *mut c_void,
+                    ];
+                    launch_on_stream(&self.bk.apply_sink_lse_f32, ((s * h) as u32, 1, 1), (128, 1, 1), 0, self.stream.0, &mut psink)?;
+                }
+            } else {
             perm(s0, seg.mod_meta.d_inv_perm.ptr, s3)?; rope(s3)?; shd_hsd(s3, s4)?;
             perm(s1, seg.mod_meta.d_inv_perm.ptr, s3)?; rope(s3)?; shd_hsd(s3, s5)?;
             perm(s2, seg.mod_meta.d_inv_perm.ptr, s3)?; shd_hsd(s3, s6)?;
@@ -469,6 +572,7 @@ impl Magi2DitEngine {
                 let mut a = s0; let mut b = s3; let mut sn = s as i32; let mut hn = NUM_HEADS_Q as i32; let mut dn = HEAD_DIM as i32;
                 let mut p: [*mut c_void; 5] = [&mut a as *mut _ as *mut c_void, &mut b as *mut _ as *mut c_void, &mut sn as *mut _ as *mut c_void, &mut hn as *mut _ as *mut c_void, &mut dn as *mut _ as *mut c_void];
                 unsafe { launch_on_stream(&self.bk.hsd_to_shd_f32, (tot.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, self.stream.0, &mut p)?; }
+            }
             }
             perm(s3, seg.mod_meta.d_perm.ptr, s0)?;
             {

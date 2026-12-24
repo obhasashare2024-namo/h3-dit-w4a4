@@ -44,14 +44,22 @@ pub enum GateUpMode {
     FiveGroup,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttnMode {
+    F32,
+    Dp4a,
+}
+
 #[derive(Debug, Clone)]
 pub struct Magi2Config {
     pub wdown_mode: WdownMode,
     pub wdown_fp32_layers: Option<(usize, usize)>,
     pub gateup_mode: GateUpMode,
+    pub attn_mode: AttnMode,
     pub attn_tile_q: usize,
     pub attn_tile_k: usize,
     pub profile: bool,
+    pub profile_detail: bool,
     pub min_avail_gib: f64,
     pub min_avail_after_slab_gib: f64,
 }
@@ -59,8 +67,8 @@ pub struct Magi2Config {
 impl Magi2Config {
     pub fn from_env() -> Result<Self> {
         let wdown_mode = match std::env::var("H3_MAGI2_WDOWN").as_deref() {
-            Ok("fp32") | Err(_) => WdownMode::Fp32,
-            Ok("i8") => WdownMode::Int8,
+            Ok("i8") | Err(_) => WdownMode::Int8,
+            Ok("fp32") => WdownMode::Fp32,
             Ok(other) => bail!("invalid H3_MAGI2_WDOWN=`{other}` (expected fp32|i8)"),
         };
         let wdown_fp32_layers = match std::env::var("H3_MAGI2_WDOWN_FP32_LAYERS") {
@@ -81,14 +89,22 @@ impl Magi2Config {
             Ok("5g") => GateUpMode::FiveGroup,
             Ok(other) => bail!("invalid H3_MAGI2_GATEUP=`{other}` (expected fold|5g)"),
         };
+        let attn_mode = match std::env::var("H3_MAGI2_ATTN").as_deref() {
+            Ok("f32") | Err(_) => AttnMode::F32,
+            Ok("dp4a") => AttnMode::Dp4a,
+            Ok(other) => bail!("invalid H3_MAGI2_ATTN=`{other}` (expected f32|dp4a)"),
+        };
         let profile = matches!(std::env::var("H3_PROFILE").as_deref(), Ok("1" | "true" | "yes"));
+        let profile_detail = matches!(std::env::var("H3_MAGI2_PROFILE_DETAIL").as_deref(), Ok("1" | "true" | "yes"));
         Ok(Self {
             wdown_mode,
             wdown_fp32_layers,
             gateup_mode,
+            attn_mode,
             attn_tile_q: 4096,
             attn_tile_k: 2048,
             profile,
+            profile_detail,
             min_avail_gib: 60.0,
             min_avail_after_slab_gib: 8.0,
         })

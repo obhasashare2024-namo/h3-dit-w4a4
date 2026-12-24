@@ -39,6 +39,11 @@ pub struct BlockKernels {
     pub attn_init_sink: CudaFunction,
     pub attn_online_softmax: CudaFunction,
     pub attn_finalize: CudaFunction,
+    pub fa_k_mean_bshd: CudaFunction,
+    pub fa_quant_qk_bshd: CudaFunction,
+    pub fa_quant_v_tiles64: CudaFunction,
+    pub fa_dp4a_d128: CudaFunction,
+    pub apply_sink_lse_f32: CudaFunction,
 }
 
 impl BlockKernels {
@@ -82,6 +87,11 @@ impl BlockKernels {
                 "magi2_attn_init_sink_f32",
                 "magi2_attn_online_softmax_f32",
                 "magi2_attn_finalize_f32",
+                "fa_k_mean_bshd",
+                "fa_quant_qk_bshd",
+                "fa_quant_v_tiles64",
+                "flash_attn_dp4a_d128",
+                "magi2_apply_sink_lse_f32",
             ],
         )?;
         Ok(Self {
@@ -101,6 +111,11 @@ impl BlockKernels {
             mhc_s3: fm.pop().unwrap(),
             mhc_s2: fm.pop().unwrap(),
             mhc_s1: fm.pop().unwrap(),
+            apply_sink_lse_f32: fa.pop().unwrap(),
+            fa_dp4a_d128: fa.pop().unwrap(),
+            fa_quant_v_tiles64: fa.pop().unwrap(),
+            fa_quant_qk_bshd: fa.pop().unwrap(),
+            fa_k_mean_bshd: fa.pop().unwrap(),
             attn_finalize: fa.pop().unwrap(),
             attn_online_softmax: fa.pop().unwrap(),
             attn_init_sink: fa.pop().unwrap(),
