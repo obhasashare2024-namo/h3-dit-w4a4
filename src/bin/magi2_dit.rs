@@ -4,6 +4,7 @@ use std::time::Instant;
 use anyhow::{bail, Result};
 use clap::Parser;
 use h3_rs::models::magi2::config::Magi2Config;
+use h3_rs::models::magi2::decode::{decode_to_mp4, DecodeSpec};
 use h3_rs::models::magi2::dit::{GlobalLayout, Magi2DitEngine, StepPack};
 use h3_rs::models::magi2::loader::read_mem_snapshot;
 use h3_rs::models::magi2::manifest::Magi2Manifest;
@@ -44,6 +45,18 @@ struct Cli {
     edl_dir: Option<PathBuf>,
     #[arg(long)]
     out_f32: Option<PathBuf>,
+    /// Optional Stage 3 CPU VAE decode + ffmpeg mux to final MP4 (runs after DiT engine & VRAM are freed!)
+    #[arg(long)]
+    out_mp4: Option<PathBuf>,
+    #[arg(long, default_value = "/mnt/1thdd/.posix_pool/magi2_cpu_venv/bin/python")]
+    vae_python: PathBuf,
+    #[arg(long, default_value = "/mnt/1thdd/.posix_pool/magi2_service")]
+    vae_service_dir: PathBuf,
+    #[arg(long)]
+    no_turbo_vae: bool,
+    /// Skip DiT sampling and run Stage 3 decode directly on existing --edl-dir/latent_{video,audio}.f32
+    #[arg(long)]
+    decode_only: bool,
     #[arg(long, default_value_t = 8)]
     steps: usize,
     #[arg(long, default_value_t = 5.0)]
@@ -170,6 +183,27 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if cli.decode_only {
+        let inp_dir = cli.inputs_dir.as_ref().ok_or_else(|| anyhow::anyhow!("--inputs-dir required for --decode-only"))?;
+        let edl_dir = cli.edl_dir.as_ref().ok_or_else(|| anyhow::anyhow!("--edl-dir required for --decode-only"))?;
+        let mp4_path = cli.out_mp4.as_ref().ok_or_else(|| anyhow::anyhow!("--out-mp4 required for --decode-only"))?;
+        let meta: InputsMeta = serde_json::from_slice(&std::fs::read(inp_dir.join("meta.json"))?)?;
+        let dec = decode_to_mp4(&DecodeSpec {
+            python_bin: &cli.vae_python,
+            service_dir: &cli.vae_service_dir,
+            edl_dir,
+            out_mp4: mp4_path,
+            vt: meta.vt,
+            vh: meta.vh,
+            vw: meta.vw,
+            audio_len: meta.audio_len,
+            use_turbo: !cli.no_turbo_vae,
+            fps: 25,
+        })?;
+        println!("MAGI2_DECODE_ONLY_OK: {} bytes={} wav={} decode_elapsed={:.2}s", mp4_path.display(), dec.mp4_bytes, dec.wav_path, dec.elapsed_s);
+        return Ok(());
+    }
+
     // Mode A: single-step-pack benchmark (PR-4)
     if let Some(ref pack_dir) = cli.step0_pack {
         let pack = StepPack::load(pack_dir)?;
@@ -270,6 +304,27 @@ fn main() -> Result<()> {
         &edl_dir, cli.steps, cli.shift, meta.seed, inp.vt, inp.vh, inp.vw, inp.audio_len,
         cli.video_cfg, cli.audio_cfg, &wdown_str, elapsed_s,
     )?;
+    // Explicitly drop DiT engine (releasing VRAM + 51.4 GiB pinned slabs) before Stage 3 CPU decode!
+    drop(layout);
+    drop(eng);
     println!("MAGI2_DIT_SAMPLE_OK: elapsed={elapsed_s:.2}s out={} edl={}", out_dir.display(), edl_dir.display());
+    if let Some(ref mp4_path) = cli.out_mp4 {
+        let dec = decode_to_mp4(&DecodeSpec {
+            python_bin: &cli.vae_python,
+            service_dir: &cli.vae_service_dir,
+            edl_dir: &edl_dir,
+            out_mp4: mp4_path,
+            vt: inp.vt,
+            vh: inp.vh,
+            vw: inp.vw,
+            audio_len: inp.audio_len,
+            use_turbo: !cli.no_turbo_vae,
+            fps: 25,
+        })?;
+        println!(
+            "MAGI2_E2E_MP4_OK: {} bytes={} wav={} decode_elapsed={:.2}s",
+            mp4_path.display(), dec.mp4_bytes, dec.wav_path, dec.elapsed_s
+        );
+    }
     Ok(())
 }

@@ -6,3 +6,4 @@ pub mod weights;
 pub mod block;
 pub mod dit;
 pub mod sampler;
+pub mod decode;
