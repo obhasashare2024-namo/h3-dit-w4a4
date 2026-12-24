@@ -340,6 +340,7 @@ pub fn sha256_hex(bytes: &[u8]) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use super::*;
     use crate::models::magi2::config::{is_mm_layer, is_moe_layer, NUM_LAYERS};
 

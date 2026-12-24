@@ -579,6 +579,8 @@ pub fn f64_metrics(got: &[f32], ref_v: &[f32]) -> (f64, f64, f64) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+    use crate::models::magi2::config::NUM_MOE_HEADS;
     use super::*;
     use crate::models::magi2::loader::{dequant_preswizzled_cpu_f32, read_tensor_bytes};
     use crate::models::magi2::manifest::Magi2Manifest;

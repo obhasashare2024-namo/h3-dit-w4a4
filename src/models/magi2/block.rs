@@ -752,7 +752,12 @@ mod tests {
         std::fs::write("/mnt/1thdd/build_workspace/magi2_poc/perm.bin", pi_b)?;
         std::fs::write("/mnt/1thdd/build_workspace/magi2_poc/inv_perm.bin", ip_b)?;
 
-        for &layer in &[0usize, 2, 39] {
+        let layers: Vec<usize> = if std::env::var("MAGI2_PARITY_ALL40").is_ok() {
+            (0..40).collect()
+        } else {
+            vec![0, 2, 39]
+        };
+        for layer in layers {
             let lw = crate::models::magi2::weights::Magi2GpuWeights::load_layer(&manifest, layer, stream.0)?;
             stream.sync()?;
             // 1. mHC pre
@@ -840,7 +845,10 @@ def chk(name, g, r, thr):
     gf, rf = g.flatten().double(), r.flatten().double()
     rel = float((gf - rf).norm() / (rf.norm() + 1e-30))
     cos = float((gf @ rf) / (gf.norm() * rf.norm() + 1e-30))
-    print(f'[magi2_layer_parity] {name:18s}: rel_L2={rel:.3e} cos={cos:.8f} (gate <= {thr:.0e})')
+    kind = name.split(' ', 1)[1]
+    stats.setdefault(kind, []).append((rel, cos))
+    if not os.environ.get('MAGI2_PARITY_ALL40') or name.startswith(('L00 ', 'L01 ', 'L02 ', 'L19 ', 'L37 ', 'L38 ', 'L39 ')):
+        print(f'[magi2_layer_parity] {name:18s}: rel_L2={rel:.3e} cos={cos:.8f} (gate <= {thr:.0e})')
     assert rel <= thr, f'{name} rel_L2 {rel} > {thr}'
     assert cos >= 0.99999, f'{name} cos {cos} < 0.99999'
 
@@ -851,7 +859,9 @@ perm = rbin('perm.bin', (S,), np.int32).long()
 inv_perm = rbin('inv_perm.bin', (S,), np.int32).long()
 ms = 1.0 / math.sqrt(4.0 * 3072.0)
 
-for l in (0, 2, 39):
+layers = range(40) if os.environ.get('MAGI2_PARITY_ALL40') else (0, 2, 39)
+stats = {}
+for l in layers:
     nm = 3 if l in (0, 1, 38, 39) else 1
     p = f'block.layers.{l}'
     hf = rmsnorm_mod(h_in.view(S, 12288), load(f'{p}.mhc_norm.weight'), nm) @ load(f'{p}.mhc_phi_fused_attn').float()
@@ -907,7 +917,10 @@ for l in (0, 2, 39):
         sh1 = glin(swiglu7(glin(mn, f'{p}.mlp.shared_expert_fc1', 1)), f'{p}.mlp.shared_expert_fc2', 1)
         sh2 = glin(swiglu7(glin(mn, f'{p}.mlp.modality_specific_shared_expert_fc1', 3)), f'{p}.mlp.modality_specific_shared_expert_fc2', 3)
         chk(f'L{l:02d} shared_mlp', rbin(f'l{l}_mlp_out.bin', (S, 3072)), sh1 + sh2, 1e-5)
-print('ALL_LAYER_PARITY_OK')
+for kind, vals in sorted(stats.items()):
+    rels = [v[0] for v in vals]; coss = [v[1] for v in vals]
+    print(f'[SUMMARY] {kind:14s} (n={len(vals):2d}): rel_L2=[{min(rels):.3e}, {max(rels):.3e}] min_cos={min(coss):.8f}')
+print(f'ALL_LAYER_PARITY_OK (checks={sum(len(v) for v in stats.values())})')
 "#;
         let out = std::process::Command::new("python3").arg("-c").arg(py).output()?;
         print!("{}", String::from_utf8_lossy(&out.stdout));
