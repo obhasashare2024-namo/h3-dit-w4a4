@@ -30,6 +30,10 @@ pub struct BlockKernels {
     pub add_bias_f32: CudaFunction,
     pub extract_head_f32: CudaFunction,
     pub insert_head_f32: CudaFunction,
+    pub compute_w_row_scale: CudaFunction,
+    pub dequant_w4_i8_opnn_fold: CudaFunction,
+    pub quant_act_i8_row: CudaFunction,
+    pub deq_i32_to_f32: CudaFunction,
     // mhc.cu
     pub mhc_s1: CudaFunction,
     pub mhc_s2: CudaFunction,
@@ -66,6 +70,10 @@ impl BlockKernels {
                 "magi2_add_bias_f32",
                 "magi2_extract_head_f32",
                 "magi2_insert_head_f32",
+                "magi2_compute_w_row_scale",
+                "magi2_dequant_w4_i8_opnn_fold",
+                "magi2_quant_act_i8_row",
+                "magi2_deq_i32_to_f32",
             ],
         )?;
         let mut fm = load_nvrtc_module(
@@ -95,6 +103,10 @@ impl BlockKernels {
             ],
         )?;
         Ok(Self {
+            deq_i32_to_f32: fc.pop().unwrap(),
+            quant_act_i8_row: fc.pop().unwrap(),
+            dequant_w4_i8_opnn_fold: fc.pop().unwrap(),
+            compute_w_row_scale: fc.pop().unwrap(),
             insert_head_f32: fc.pop().unwrap(),
             extract_head_f32: fc.pop().unwrap(),
             add_bias_f32: fc.pop().unwrap(),

@@ -50,12 +50,19 @@ pub enum AttnMode {
     Dp4a,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinearMode {
+    F32,
+    Int8,
+}
+
 #[derive(Debug, Clone)]
 pub struct Magi2Config {
     pub wdown_mode: WdownMode,
     pub wdown_fp32_layers: Option<(usize, usize)>,
     pub gateup_mode: GateUpMode,
     pub attn_mode: AttnMode,
+    pub linear_mode: LinearMode,
     pub attn_tile_q: usize,
     pub attn_tile_k: usize,
     pub profile: bool,
@@ -94,6 +101,11 @@ impl Magi2Config {
             Ok("dp4a") => AttnMode::Dp4a,
             Ok(other) => bail!("invalid H3_MAGI2_ATTN=`{other}` (expected f32|dp4a)"),
         };
+        let linear_mode = match std::env::var("H3_MAGI2_LINEAR").as_deref() {
+            Ok("f32") | Err(_) => LinearMode::F32,
+            Ok("i8") => LinearMode::Int8,
+            Ok(other) => bail!("invalid H3_MAGI2_LINEAR=`{other}` (expected f32|i8)"),
+        };
         let profile = matches!(std::env::var("H3_PROFILE").as_deref(), Ok("1" | "true" | "yes"));
         let profile_detail = matches!(std::env::var("H3_MAGI2_PROFILE_DETAIL").as_deref(), Ok("1" | "true" | "yes"));
         Ok(Self {
@@ -101,6 +113,7 @@ impl Magi2Config {
             wdown_fp32_layers,
             gateup_mode,
             attn_mode,
+            linear_mode,
             attn_tile_q: 4096,
             attn_tile_k: 2048,
             profile,

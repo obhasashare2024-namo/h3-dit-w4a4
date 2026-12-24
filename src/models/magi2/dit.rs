@@ -14,7 +14,7 @@ use crate::backends::magi2_sm61_ffi::{
 };
 use crate::models::magi2::block::{BlockKernels, ModalityMeta};
 use crate::models::magi2::config::{
-    is_moe_layer, AttnMode, Magi2Config, EXPERT_DIM, HEAD_DIM, HIDDEN_SIZE, NUM_HEADS_Q, NUM_LAYERS,
+    is_moe_layer, AttnMode, LinearMode, Magi2Config, EXPERT_DIM, HEAD_DIM, HIDDEN_SIZE, NUM_HEADS_Q, NUM_LAYERS,
     NUM_MOE_HEADS, STREAM_DIM,
 };
 use crate::models::magi2::loader::{read_mem_snapshot, MoePinnedStore};
@@ -258,9 +258,10 @@ impl Magi2DitEngine {
         let (used, tot) = query_vram_mib()?;
         let snap = read_mem_snapshot()?;
         println!(
-            "[magi2-dit] Engine loaded in {:.1}s | attn={:?} wdown={:?} | VRAM={used:.0}/{tot:.0} MiB | MemAvail={:.2} GiB Shmem={:.2} GiB Swap={}",
+            "[magi2-dit] Engine loaded in {:.1}s | attn={:?} lin={:?} wdown={:?} | VRAM={used:.0}/{tot:.0} MiB | MemAvail={:.2} GiB Shmem={:.2} GiB Swap={}",
             t0.elapsed().as_secs_f64(),
             eng.cfg.attn_mode,
+            eng.cfg.linear_mode,
             eng.cfg.wdown_mode,
             snap.mem_available_bytes as f64 / (1u64 << 30) as f64,
             snap.shmem_bytes as f64 / (1u64 << 30) as f64,
@@ -269,10 +270,10 @@ impl Magi2DitEngine {
         Ok(eng)
     }
 
-    fn dequant(&self, w: &crate::models::magi2::weights::W4Gpu, e: usize) -> Result<(usize, usize)> {
+    fn dequant_at(&self, w: &crate::models::magi2::weights::W4Gpu, e: usize, dst_ptr: u64) -> Result<(usize, usize)> {
         let n_e = w.n_raw / w.num_experts;
         let k_e = w.k_raw;
-        let mut pd = self.d_w_deq.ptr;
+        let mut pd = dst_ptr;
         let mut pq = w.qw.ptr + (e * (w.qw.bytes / w.num_experts)) as u64;
         let mut ps = w.sc.ptr + (e * (w.sc.bytes / w.num_experts)) as u64;
         let mut ni = n_e as i32;
@@ -284,6 +285,134 @@ impl Magi2DitEngine {
         ];
         unsafe { launch_on_stream(&self.bk.dequant_w4_f32, ((n_e * (k_e / 8)).div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, self.stream.0, &mut p)?; }
         Ok((n_e, k_e))
+    }
+
+    fn dequant(&self, w: &crate::models::magi2::weights::W4Gpu, e: usize) -> Result<(usize, usize)> {
+        self.dequant_at(w, e, self.d_w_deq.ptr)
+    }
+
+    /// Unpack preswizzled W4 (group-256) -> W_i8[K, N] (OP_N) + w_sc[N] f32 at caller-supplied scratch pointers.
+    fn dequant_w4_i8_fold_at(
+        &self,
+        w: &crate::models::magi2::weights::W4Gpu,
+        e: usize,
+        dst_w8: u64,
+        dst_ws: u64,
+    ) -> Result<(usize, usize)> {
+        let n_e = w.n_raw / w.num_experts;
+        let k_e = w.k_raw;
+        let g_cnt = k_e / 256;
+        let mut pq = w.qw.ptr + (e * (w.qw.bytes / w.num_experts)) as u64;
+        let mut ps = w.sc.ptr + (e * (w.sc.bytes / w.num_experts)) as u64;
+        let mut pws = dst_ws;
+        let mut pw8 = dst_w8;
+        let (mut ni, mut ki, mut gi) = (n_e as i32, k_e as i32, g_cnt as i32);
+        let mut p1: [*mut c_void; 4] = [
+            &mut ps as *mut _ as *mut c_void, &mut pws as *mut _ as *mut c_void,
+            &mut ni as *mut _ as *mut c_void, &mut gi as *mut _ as *mut c_void,
+        ];
+        unsafe { launch_on_stream(&self.bk.compute_w_row_scale, (n_e as u32, 1, 1), (256, 1, 1), 0, self.stream.0, &mut p1)?; }
+        let mut p2: [*mut c_void; 6] = [
+            &mut pw8 as *mut _ as *mut c_void, &mut pq as *mut _ as *mut c_void,
+            &mut ps as *mut _ as *mut c_void, &mut pws as *mut _ as *mut c_void,
+            &mut ni as *mut _ as *mut c_void, &mut ki as *mut _ as *mut c_void,
+        ];
+        let gx = n_e.div_ceil(32) as u32;
+        let gy = (k_e / 64) as u32;
+        unsafe { launch_on_stream(&self.bk.dequant_w4_i8_opnn_fold, (gx, gy, 1), (256, 1, 1), 0, self.stream.0, &mut p2)?; }
+        Ok((n_e, k_e))
+    }
+
+    /// Run `Y[M, N] = X[M, K] * W_i8[K, N]^T` using `cublasGemmEx(OP_N, OP_N)` DP4A, chunking M inside `scratch_ptr..+scratch_bytes`.
+    fn run_gemm_i8_chunked(
+        &self,
+        d_w8: u64,
+        d_ws: u64,
+        dx: u64,
+        do_: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        scratch_ptr: u64,
+        scratch_bytes: usize,
+    ) -> Result<()> {
+        let align256 = |x: usize| (x + 255) & !255;
+        let m_pad_full = (m + 3) & !3;
+        // Try fitting all X_i8 + xs + chunked C_i32 inside scratch_bytes
+        // Reserve x_sc for max chunk <= m_pad_full; pick largest mc divisible by 4 fitting X_i8[mc,K]+xs[mc]+C_i32[mc,N]
+        let per_row = k + 4 + n * 4;
+        let max_mc = ((scratch_bytes.saturating_sub(1024)) / per_row) & !3;
+        if max_mc < 4 {
+            bail!("i8 scratch too small: {} bytes for N={n} K={k}", scratch_bytes);
+        }
+        let mc_cap = max_mc.min(m_pad_full);
+        let mut off = 0usize;
+        let bump = |off: &mut usize, nb: usize| -> u64 {
+            let cur = *off;
+            *off += align256(nb);
+            scratch_ptr + cur as u64
+        };
+        let d_x8 = bump(&mut off, mc_cap * k);
+        let d_xs = bump(&mut off, mc_cap * 4);
+        let d_c32 = bump(&mut off, mc_cap * n * 4);
+        if off > scratch_bytes {
+            bail!("i8 scratch overflow: {off} > {scratch_bytes}");
+        }
+        let mut r0 = 0usize;
+        while r0 < m {
+            let mc = (m - r0).min(mc_cap);
+            let mc_pad = (mc + 3) & !3;
+            let mut px = dx + (r0 * k * 4) as u64;
+            let mut px8 = d_x8;
+            let mut pxs = d_xs;
+            let (mut mi, mut mpi, mut ki, mut ni) = (mc as i32, mc_pad as i32, k as i32, n as i32);
+            let mut pq: [*mut c_void; 6] = [
+                &mut px as *mut _ as *mut c_void, &mut px8 as *mut _ as *mut c_void,
+                &mut pxs as *mut _ as *mut c_void, &mut mi as *mut _ as *mut c_void,
+                &mut mpi as *mut _ as *mut c_void, &mut ki as *mut _ as *mut c_void,
+            ];
+            unsafe { launch_on_stream(&self.bk.quant_act_i8_row, (mc_pad as u32, 1, 1), (256, 1, 1), 0, self.stream.0, &mut pq)?; }
+            self.blas.gemm_i8_opnn(d_w8, d_x8, d_c32, mc_pad as i32, n as i32, k as i32)?;
+            let mut pc = d_c32;
+            let mut pws = d_ws;
+            let mut py = do_ + (r0 * n * 4) as u64;
+            let mut pd: [*mut c_void; 6] = [
+                &mut pc as *mut _ as *mut c_void, &mut pxs as *mut _ as *mut c_void,
+                &mut pws as *mut _ as *mut c_void, &mut py as *mut _ as *mut c_void,
+                &mut mi as *mut _ as *mut c_void, &mut ni as *mut _ as *mut c_void,
+            ];
+            let tot4 = (mc * (n / 4)) as usize;
+            unsafe { launch_on_stream(&self.bk.deq_i32_to_f32, (tot4.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, self.stream.0, &mut pd)?; }
+            r0 += mc;
+        }
+        Ok(())
+    }
+
+    fn lin_i8_fold(&self, w: &crate::models::magi2::weights::W4Gpu, dx: u64, do_: u64, mm: &ModalityMeta) -> Result<()> {
+        if w.num_experts != 1 || w.k_raw % 256 != 0 || w.n_raw % 4 != 0 {
+            return self.lin_f32(w, dx, do_, mm);
+        }
+        self.blas.set_stream(self.stream.0)?;
+        let align256 = |x: usize| (x + 255) & !255;
+        let w8_bytes = align256(w.k_raw * w.n_raw);
+        let ws_bytes = align256(w.n_raw * 4);
+        let d_w8 = self.d_w_deq.ptr;
+        let d_ws = self.d_w_deq.ptr + w8_bytes as u64;
+        let (n_e, k_e) = self.dequant_w4_i8_fold_at(w, 0, d_w8, d_ws)?;
+        let used = w8_bytes + ws_bytes;
+        self.run_gemm_i8_chunked(
+            d_w8, d_ws, dx, do_, mm.s_len, n_e, k_e,
+            self.d_w_deq.ptr + used as u64,
+            self.d_w_deq.bytes - used,
+        )
+    }
+
+    fn lin_opt(&self, l_idx: usize, w: &crate::models::magi2::weights::W4Gpu, dx: u64, do_: u64, mm: &ModalityMeta) -> Result<()> {
+        if self.cfg.linear_mode == LinearMode::Int8 && is_moe_layer(l_idx) && w.num_experts == 1 {
+            self.lin_i8_fold(w, dx, do_, mm)
+        } else {
+            self.lin_f32(w, dx, do_, mm)
+        }
     }
 
     fn lin_f32(&self, w: &crate::models::magi2::weights::W4Gpu, dx: u64, do_: u64, mm: &ModalityMeta) -> Result<()> {
@@ -360,7 +489,7 @@ impl Magi2DitEngine {
         unsafe { launch_on_stream(&self.bk.mhc_s3, (s as u32, 1, 1), (256, 1, 1), 0, self.stream.0, &mut p) }
     }
 
-    fn attention_varlen(&self, l: &LayerGpuWeights, layout: &GlobalLayout) -> Result<()> {
+    fn attention_varlen(&self, l_idx: usize, l: &LayerGpuWeights, layout: &GlobalLayout) -> Result<()> {
         // Non-overlapping aliased scratch slots (each seg_bytes):
         let sb = self.seg_bytes as u64;
         let s0 = self.d_norm.ptr;               // seg_in / q / oh / gated
@@ -386,7 +515,7 @@ impl Magi2DitEngine {
 
             self.rmsnorm(s0, l.attn_pre_norm.ptr, s1, s, 1, HIDDEN_SIZE, nm, &seg.mod_meta)?;
             self.lin_f32(&l.linear_g, s1, self.d_g.ptr, &seg.mod_meta)?;
-            self.lin_f32(&l.linear_qkv, s1, s4, &seg.mod_meta)?; // s4..s6 hold qkv!
+            self.lin_opt(l_idx, &l.linear_qkv, s1, s4, &seg.mod_meta)?; // s4..s6 hold qkv!
             {
                 let mut pqkv = s4; let mut pq = s0; let mut pk = s1; let mut pv = s2;
                 let mut qd = HIDDEN_SIZE as i32; let mut kvd = HIDDEN_SIZE as i32;
@@ -581,7 +710,7 @@ impl Magi2DitEngine {
                 let mut p: [*mut c_void; 5] = [&mut po as *mut _ as *mut c_void, &mut pg as *mut _ as *mut c_void, &mut sn as *mut _ as *mut c_void, &mut hn as *mut _ as *mut c_void, &mut dn as *mut _ as *mut c_void];
                 unsafe { launch_on_stream(&self.bk.sigmoid_mul_gate_f32, (tot.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, self.stream.0, &mut p)?; }
             }
-            self.lin_f32(&l.linear_proj, s0, s2, &seg.mod_meta)?;
+            self.lin_opt(l_idx, &l.linear_proj, s0, s2, &seg.mod_meta)?;
             let mut ps = s2; let mut pm = seg.d_seg_to_gperm.ptr; let mut pd = self.d_branch.ptr;
             let mut si = s as i32; let mut wi = HIDDEN_SIZE as i32;
             let mut psc: [*mut c_void; 5] = [&mut ps as *mut _ as *mut c_void, &mut pm as *mut _ as *mut c_void, &mut pd as *mut _ as *mut c_void, &mut si as *mut _ as *mut c_void, &mut wi as *mut _ as *mut c_void];
@@ -590,26 +719,84 @@ impl Magi2DitEngine {
         Ok(())
     }
 
-    fn run_swiglu7_mlp(&self, fc1: &crate::models::magi2::weights::W4Gpu, fc2: &crate::models::magi2::weights::W4Gpu, dx: u64, do_: u64, inter: usize, mm: &ModalityMeta) -> Result<()> {
+    fn run_swiglu7_mlp(&self, l_idx: usize, fc1: &crate::models::magi2::weights::W4Gpu, fc2: &crate::models::magi2::weights::W4Gpu, dx: u64, do_: u64, inter: usize, mm: &ModalityMeta) -> Result<()> {
         self.blas.set_stream(self.stream.0)?;
         let sizes: Vec<usize> = if fc1.num_experts == 1 { vec![mm.s_len] } else { mm.group_sizes.to_vec() };
+        let use_i8 = self.cfg.linear_mode == LinearMode::Int8
+            && is_moe_layer(l_idx)
+            && fc1.k_raw % 256 == 0
+            && fc2.k_raw % 256 == 0
+            && (inter * 2) % 4 == 0
+            && HIDDEN_SIZE % 4 == 0;
+        let align256 = |x: usize| (x + 255) & !255;
+        let fc1_n = fc1.n_raw / fc1.num_experts;
+        let fc2_n = fc2.n_raw / fc2.num_experts;
+        let fc1_f32_b = align256(fc1_n * fc1.k_raw * 4);
+        let fc2_f32_b = align256(fc2_n * fc2.k_raw * 4);
+        let both_f32 = fc1_f32_b + fc2_f32_b <= self.d_w_deq.bytes;
         let mut off = 0usize;
         for (e, m_tot) in sizes.into_iter().enumerate() {
             if m_tot == 0 { continue; }
-            self.dequant(fc1, e)?;
-            let mut c0 = 0usize;
-            while c0 < m_tot {
+            if use_i8 {
+                let w1_b = align256(fc1.k_raw * fc1_n);
+                let ws1_b = align256(fc1_n * 4);
+                let w2_b = align256(fc2.k_raw * fc2_n);
+                let ws2_b = align256(fc2_n * 4);
+                let d_w1 = self.d_w_deq.ptr;
+                let d_ws1 = d_w1 + w1_b as u64;
+                let d_w2 = d_ws1 + ws1_b as u64;
+                let d_ws2 = d_w2 + w2_b as u64;
+                let used = w1_b + ws1_b + w2_b + ws2_b;
+                let scr_ptr = self.d_w_deq.ptr + used as u64;
+                let scr_b = self.d_w_deq.bytes - used;
+                self.dequant_w4_i8_fold_at(fc1, e, d_w1, d_ws1)?;
+                self.dequant_w4_i8_fold_at(fc2, e, d_w2, d_ws2)?;
                 let mc_cap = ((self.mlp_chunk * 16384) / (inter * 2)).max(1);
-                let mc = (m_tot - c0).min(mc_cap);
-                self.blas.gemm_f32_optn(self.d_w_deq.ptr, dx + ((off + c0) * HIDDEN_SIZE * 4) as u64, self.d_mlp_up.ptr, mc as i32, (inter * 2) as i32, HIDDEN_SIZE as i32)?;
-                let tot = mc * inter;
-                let mut px = self.d_mlp_up.ptr; let mut po = self.d_mlp_act.ptr; let mut n = tot as u64;
-                let mut p: [*mut c_void; 3] = [&mut px as *mut _ as *mut c_void, &mut po as *mut _ as *mut c_void, &mut n as *mut _ as *mut c_void];
-                unsafe { launch_on_stream(&self.bk.swiglu7_f32, (tot.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, self.stream.0, &mut p)?; }
-                self.dequant(fc2, e)?;
-                self.blas.gemm_f32_optn(self.d_w_deq.ptr, self.d_mlp_act.ptr, do_ + ((off + c0) * HIDDEN_SIZE * 4) as u64, mc as i32, HIDDEN_SIZE as i32, inter as i32)?;
-                c0 += mc;
-                if c0 < m_tot { self.dequant(fc1, e)?; }
+                let mut c0 = 0usize;
+                while c0 < m_tot {
+                    let mc = (m_tot - c0).min(mc_cap);
+                    self.run_gemm_i8_chunked(d_w1, d_ws1, dx + ((off + c0) * HIDDEN_SIZE * 4) as u64, self.d_mlp_up.ptr, mc, inter * 2, HIDDEN_SIZE, scr_ptr, scr_b)?;
+                    let tot = mc * inter;
+                    let mut px = self.d_mlp_up.ptr; let mut po = self.d_mlp_act.ptr; let mut n = tot as u64;
+                    let mut p: [*mut c_void; 3] = [&mut px as *mut _ as *mut c_void, &mut po as *mut _ as *mut c_void, &mut n as *mut _ as *mut c_void];
+                    unsafe { launch_on_stream(&self.bk.swiglu7_f32, (tot.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, self.stream.0, &mut p)?; }
+                    self.run_gemm_i8_chunked(d_w2, d_ws2, self.d_mlp_act.ptr, do_ + ((off + c0) * HIDDEN_SIZE * 4) as u64, mc, HIDDEN_SIZE, inter, scr_ptr, scr_b)?;
+                    c0 += mc;
+                }
+            } else if both_f32 {
+                // Zero redundant dequantization: unpack fc1 & fc2 ONCE into d_w_deq!
+                let d_w1 = self.d_w_deq.ptr;
+                let d_w2 = self.d_w_deq.ptr + fc1_f32_b as u64;
+                self.dequant_at(fc1, e, d_w1)?;
+                self.dequant_at(fc2, e, d_w2)?;
+                let mc_cap = ((self.mlp_chunk * 16384) / (inter * 2)).max(1);
+                let mut c0 = 0usize;
+                while c0 < m_tot {
+                    let mc = (m_tot - c0).min(mc_cap);
+                    self.blas.gemm_f32_optn(d_w1, dx + ((off + c0) * HIDDEN_SIZE * 4) as u64, self.d_mlp_up.ptr, mc as i32, (inter * 2) as i32, HIDDEN_SIZE as i32)?;
+                    let tot = mc * inter;
+                    let mut px = self.d_mlp_up.ptr; let mut po = self.d_mlp_act.ptr; let mut n = tot as u64;
+                    let mut p: [*mut c_void; 3] = [&mut px as *mut _ as *mut c_void, &mut po as *mut _ as *mut c_void, &mut n as *mut _ as *mut c_void];
+                    unsafe { launch_on_stream(&self.bk.swiglu7_f32, (tot.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, self.stream.0, &mut p)?; }
+                    self.blas.gemm_f32_optn(d_w2, self.d_mlp_act.ptr, do_ + ((off + c0) * HIDDEN_SIZE * 4) as u64, mc as i32, HIDDEN_SIZE as i32, inter as i32)?;
+                    c0 += mc;
+                }
+            } else {
+                self.dequant(fc1, e)?;
+                let mut c0 = 0usize;
+                while c0 < m_tot {
+                    let mc_cap = ((self.mlp_chunk * 16384) / (inter * 2)).max(1);
+                    let mc = (m_tot - c0).min(mc_cap);
+                    self.blas.gemm_f32_optn(self.d_w_deq.ptr, dx + ((off + c0) * HIDDEN_SIZE * 4) as u64, self.d_mlp_up.ptr, mc as i32, (inter * 2) as i32, HIDDEN_SIZE as i32)?;
+                    let tot = mc * inter;
+                    let mut px = self.d_mlp_up.ptr; let mut po = self.d_mlp_act.ptr; let mut n = tot as u64;
+                    let mut p: [*mut c_void; 3] = [&mut px as *mut _ as *mut c_void, &mut po as *mut _ as *mut c_void, &mut n as *mut _ as *mut c_void];
+                    unsafe { launch_on_stream(&self.bk.swiglu7_f32, (tot.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, self.stream.0, &mut p)?; }
+                    self.dequant(fc2, e)?;
+                    self.blas.gemm_f32_optn(self.d_w_deq.ptr, self.d_mlp_act.ptr, do_ + ((off + c0) * HIDDEN_SIZE * 4) as u64, mc as i32, HIDDEN_SIZE as i32, inter as i32)?;
+                    c0 += mc;
+                    if c0 < m_tot { self.dequant(fc1, e)?; }
+                }
             }
             off += m_tot;
         }
@@ -751,7 +938,7 @@ impl Magi2DitEngine {
             mhc_s += t0.elapsed().as_secs_f64();
 
             let t0 = Instant::now();
-            self.attention_varlen(l, layout)?;
+            self.attention_varlen(l_idx, l, layout)?;
             self.stream.sync()?;
             attn_s += t0.elapsed().as_secs_f64();
 
@@ -764,15 +951,15 @@ impl Magi2DitEngine {
             if !is_moe_layer(l_idx) {
                 let t0 = Instant::now();
                 self.rmsnorm(self.d_x.ptr, l.mlp_pre_norm.ptr, self.d_norm.ptr, s, 1, HIDDEN_SIZE, 3, &layout.mod_meta)?;
-                self.run_swiglu7_mlp(l.up_gate_proj.as_ref().unwrap(), l.down_proj.as_ref().unwrap(), self.d_norm.ptr, self.d_branch.ptr, 8192, &layout.mod_meta)?;
+                self.run_swiglu7_mlp(l_idx, l.up_gate_proj.as_ref().unwrap(), l.down_proj.as_ref().unwrap(), self.d_norm.ptr, self.d_branch.ptr, 8192, &layout.mod_meta)?;
                 self.stream.sync()?;
                 dense_mlp_s += t0.elapsed().as_secs_f64();
             } else {
                 let t0 = Instant::now();
                 self.rmsnorm(self.d_x.ptr, l.mlp_pre_norm.ptr, self.d_norm.ptr, s, 1, HIDDEN_SIZE, 3, &layout.mod_meta)?;
-                self.lin_f32(l.split_linear.as_ref().unwrap(), self.d_norm.ptr, self.d_branch.ptr, &layout.mod_meta)?;
-                self.run_swiglu7_mlp(l.shared_fc1.as_ref().unwrap(), l.shared_fc2.as_ref().unwrap(), self.d_norm.ptr, self.d_shared_out.ptr, 1280, &layout.mod_meta)?;
-                self.run_swiglu7_mlp(l.mod_shared_fc1.as_ref().unwrap(), l.mod_shared_fc2.as_ref().unwrap(), self.d_norm.ptr, self.d_norm.ptr, 1280, &layout.mod_meta)?;
+                self.lin_opt(l_idx, l.split_linear.as_ref().unwrap(), self.d_norm.ptr, self.d_branch.ptr, &layout.mod_meta)?;
+                self.run_swiglu7_mlp(l_idx, l.shared_fc1.as_ref().unwrap(), l.shared_fc2.as_ref().unwrap(), self.d_norm.ptr, self.d_shared_out.ptr, 1280, &layout.mod_meta)?;
+                self.run_swiglu7_mlp(l_idx, l.mod_shared_fc1.as_ref().unwrap(), l.mod_shared_fc2.as_ref().unwrap(), self.d_norm.ptr, self.d_norm.ptr, 1280, &layout.mod_meta)?;
                 self.add_inplace(self.d_shared_out.ptr, self.d_norm.ptr, s * HIDDEN_SIZE)?;
                 let rg = l.router_gate.as_ref().unwrap();
                 self.dequant(rg, 0)?;
@@ -782,6 +969,46 @@ impl Magi2DitEngine {
                 let t0 = Instant::now();
                 let use_fp32 = self.cfg.layer_wdown_is_fp32(l_idx);
                 let rb_base = l.router_bias.as_ref().unwrap().ptr;
+                // 3a (lossless): queue ALL 12 heads' routers on s_comp with ONE sync per layer (432 -> 36 syncs)!
+                let mut all_tidx: Vec<Vec<i32>> = (0..NUM_MOE_HEADS).map(|_| vec![0i32; s * 6]).collect();
+                let mut all_tw: Vec<Vec<f32>> = (0..NUM_MOE_HEADS).map(|_| vec![0.0f32; s * 6]).collect();
+                self.moe_ws.blas.set_stream(self.moe_ws.s_comp.0)?;
+                for h in 0..NUM_MOE_HEADS {
+                    let mut psrc = self.d_branch.ptr;
+                    let mut pdst = d_xh;
+                    let mut si = s as i32;
+                    let mut di = HIDDEN_SIZE as i32;
+                    let mut hoff = (h * EXPERT_DIM) as i32;
+                    let mut dh = EXPERT_DIM as i32;
+                    let mut pe: [*mut c_void; 6] = [
+                        &mut psrc as *mut _ as *mut c_void, &mut pdst as *mut _ as *mut c_void,
+                        &mut si as *mut _ as *mut c_void, &mut di as *mut _ as *mut c_void,
+                        &mut hoff as *mut _ as *mut c_void, &mut dh as *mut _ as *mut c_void,
+                    ];
+                    unsafe {
+                        launch_on_stream(&self.bk.extract_head_f32, ((s * EXPERT_DIM).div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, self.moe_ws.s_comp.0, &mut pe)?;
+                    }
+                    let d_gate_h = self.d_w_deq.ptr + (h * EXPERT_DIM * EXPERT_DIM * 4) as u64;
+                    let d_bias_h = rb_base + (h * EXPERT_DIM * 4) as u64;
+                    self.moe_ws.blas.gemm_f32_optn(d_gate_h, d_xh, self.moe_ws.d_logits.ptr, s as i32, 256, EXPERT_DIM as i32)?;
+                    let mut e_i32 = 256i32;
+                    let mut rs = crate::models::magi2::config::ROUTE_SCALE;
+                    let mut p_log = self.moe_ws.d_logits.ptr;
+                    let mut p_bias = d_bias_h;
+                    let mut p_idx = self.moe_ws.d_topk_idx.ptr;
+                    let mut p_w = self.moe_ws.d_topk_w.ptr;
+                    let mut rp: [*mut c_void; 7] = [
+                        &mut p_log as *mut _ as *mut c_void, &mut p_bias as *mut _ as *mut c_void,
+                        &mut p_idx as *mut _ as *mut c_void, &mut p_w as *mut _ as *mut c_void,
+                        &mut si as *mut _ as *mut c_void, &mut e_i32 as *mut _ as *mut c_void,
+                        &mut rs as *mut _ as *mut c_void,
+                    ];
+                    unsafe { launch_on_stream(&self.moe_ws.kernels.router_topk, (s as u32, 1, 1), (256, 1, 1), 0, self.moe_ws.s_comp.0, &mut rp)?; }
+                    self.moe_ws.d_topk_idx.d2h_async(all_tidx[h].as_mut_ptr() as *mut u8, 0, all_tidx[h].len() * 4, self.moe_ws.s_comp.0)?;
+                    self.moe_ws.d_topk_w.d2h_async(all_tw[h].as_mut_ptr() as *mut u8, 0, all_tw[h].len() * 4, self.moe_ws.s_comp.0)?;
+                }
+                self.moe_ws.s_comp.sync()?;
+                let plans: Vec<_> = (0..NUM_MOE_HEADS).map(|h| build_routing_plan(&all_tidx[h], &all_tw[h], s)).collect();
                 for h in 0..NUM_MOE_HEADS {
                     let cur_slot = h & 1;
                     if h + 1 < NUM_MOE_HEADS {
@@ -789,34 +1016,24 @@ impl Magi2DitEngine {
                     } else if l_idx + 1 <= 37 {
                         self.moe_ws.slots[cur_slot ^ 1].enqueue_head_h2d(&self.moe_store, l_idx + 1, 0, &self.moe_ws.s_h2d)?;
                     }
-                    {
-                        let mut psrc = self.d_branch.ptr;
-                        let mut pdst = d_xh;
-                        let mut si = s as i32;
-                        let mut di = HIDDEN_SIZE as i32;
-                        let mut hoff = (h * EXPERT_DIM) as i32;
-                        let mut dh = EXPERT_DIM as i32;
-                        let mut pe: [*mut c_void; 6] = [
-                            &mut psrc as *mut _ as *mut c_void, &mut pdst as *mut _ as *mut c_void,
-                            &mut si as *mut _ as *mut c_void, &mut di as *mut _ as *mut c_void,
-                            &mut hoff as *mut _ as *mut c_void, &mut dh as *mut _ as *mut c_void,
-                        ];
-                        unsafe {
-                            launch_on_stream(&self.bk.extract_head_f32, ((s * EXPERT_DIM).div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, self.moe_ws.s_comp.0, &mut pe)?;
-                        }
+                    let mut psrc = self.d_branch.ptr;
+                    let mut pdst = d_xh;
+                    let mut si = s as i32;
+                    let mut di = HIDDEN_SIZE as i32;
+                    let mut hoff = (h * EXPERT_DIM) as i32;
+                    let mut dh = EXPERT_DIM as i32;
+                    let mut pe: [*mut c_void; 6] = [
+                        &mut psrc as *mut _ as *mut c_void, &mut pdst as *mut _ as *mut c_void,
+                        &mut si as *mut _ as *mut c_void, &mut di as *mut _ as *mut c_void,
+                        &mut hoff as *mut _ as *mut c_void, &mut dh as *mut _ as *mut c_void,
+                    ];
+                    unsafe {
+                        launch_on_stream(&self.bk.extract_head_f32, ((s * EXPERT_DIM).div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, self.moe_ws.s_comp.0, &mut pe)?;
                     }
-                    let d_gate_h = self.d_w_deq.ptr + (h * EXPERT_DIM * EXPERT_DIM * 4) as u64;
-                    let d_bias_h = rb_base + (h * EXPERT_DIM * 4) as u64;
-                    let (tidx, tw) = self.moe_ws.route_head(d_xh, d_gate_h, d_bias_h, s)?;
-                    let plan = build_routing_plan(&tidx, &tw, s);
-                    self.moe_ws.compute_head_slot(cur_slot, &plan, d_xh, d_yh, s, use_fp32)?;
+                    self.moe_ws.compute_head_slot(cur_slot, &plans[h], d_xh, d_yh, s, use_fp32)?;
                     {
                         let mut psrc = d_yh;
                         let mut pdst = self.d_norm.ptr;
-                        let mut si = s as i32;
-                        let mut di = HIDDEN_SIZE as i32;
-                        let mut hoff = (h * EXPERT_DIM) as i32;
-                        let mut dh = EXPERT_DIM as i32;
                         let mut pi: [*mut c_void; 6] = [
                             &mut psrc as *mut _ as *mut c_void, &mut pdst as *mut _ as *mut c_void,
                             &mut si as *mut _ as *mut c_void, &mut di as *mut _ as *mut c_void,
@@ -831,7 +1048,7 @@ impl Magi2DitEngine {
                 moe_r_s += t0.elapsed().as_secs_f64();
 
                 let t0 = Instant::now();
-                self.lin_f32(l.merge_linear.as_ref().unwrap(), self.d_norm.ptr, self.d_branch.ptr, &layout.mod_meta)?;
+                self.lin_opt(l_idx, l.merge_linear.as_ref().unwrap(), self.d_norm.ptr, self.d_branch.ptr, &layout.mod_meta)?;
                 self.add_inplace(self.d_branch.ptr, self.d_shared_out.ptr, s * HIDDEN_SIZE)?;
                 self.stream.sync()?;
                 moe_m_s += t0.elapsed().as_secs_f64();
