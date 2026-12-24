@@ -45,3 +45,8 @@ pub mod weights;
 #[cfg(feature = "cuda")]
 pub mod streaming;
 pub mod preset_ini;
+
+#[cfg(feature = "magi2")]
+pub mod backends;
+#[cfg(feature = "magi2")]
+pub mod models;

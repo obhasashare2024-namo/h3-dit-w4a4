@@ -50,6 +50,7 @@ mlx = ["dep:mlx-rs", "candle-core/metal", "candle-nn/metal"]
 # `h3 serve` / `h3_rs::serve` (ntex HTTP server)
 serve = ["dep:ntex", "dep:tokio"]
 flash-attn = ["cuda", "dep:candle-flash-attn"]
+magi2 = ["cuda"]
 
 [profile.release]
 opt-level = 3
@@ -108,3 +109,8 @@ required-features = ["serve", "cuda"]
 
 [patch.crates-io]
 candle-kernels = { path = "vendor/candle-kernels" }
+
+[[bin]]
+name = "magi2_dit"
+path = "src/bin/magi2_dit.rs"
+required-features = ["magi2", "cuda"]
