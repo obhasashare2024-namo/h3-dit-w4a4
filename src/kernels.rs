@@ -2910,6 +2910,377 @@ flash_attn_dp4a_d128(
 }
 
 
+
+extern "C" __global__ void nan_to_num_k(const void* __restrict__ in, void* __restrict__ out, int kind, unsigned long long n, float maxv) {
+    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = ldf(in, kind, i);
+    if (!(v == v)) v = 0.0f;
+    else if (v > maxv) v = maxv;
+    else if (v < -maxv) v = -maxv;
+    stf(out, kind, i, v);
+}
+
+extern "C" __global__ void fa_quant_qk_bshd_d64(
+    const float* __restrict__ X, const float* __restrict__ k_mean,
+    signed char* __restrict__ out_i8, float* __restrict__ out_scale, float* __restrict__ out_qbias,
+    int B, int S, int H, int Hkv, int S_pad,
+    int subtract_mean, int compute_bias, float attn_scale
+) {
+    int wg = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int tot = B * H * S;
+    if (wg >= tot) return;
+    int lane = threadIdx.x & 31;
+    int s = wg % S, bh = wg / S;
+    int b = bh / H, h = bh - b * H;
+    int hkv = h / (H / Hkv);
+
+    const float* xr = X + (((size_t)b * S + s) * H + h) * 64;
+    const float* mr = k_mean ? (k_mean + ((size_t)b * Hkv + hkv) * 64) : nullptr;
+    signed char* yr = out_i8 + ((size_t)bh * S_pad + s) * 64;
+
+    float v[2];
+    float amax = 0.0f;
+    float bias_part = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        int d = lane + i * 32;
+        float x = xr[d];
+        float mv = mr ? mr[d] : 0.0f;
+        if (compute_bias) bias_part += x * mv;
+        if (subtract_mean) x -= mv;
+        v[i] = x;
+        amax = fmaxf(amax, fabsf(x));
+    }
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+        if (compute_bias) bias_part += __shfl_xor_sync(0xffffffff, bias_part, off);
+    }
+    float sc = fmaxf(amax * (1.0f / 127.0f), 1e-20f);
+    float inv = 1.0f / sc;
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        int d = lane + i * 32;
+        int q = max(-127, min(127, __float2int_rn(v[i] * inv)));
+        yr[d] = (signed char)q;
+    }
+    if (lane == 0) {
+        out_scale[(size_t)bh * S + s] = sc;
+        if (compute_bias && out_qbias) {
+            out_qbias[(size_t)bh * S + s] = bias_part * attn_scale;
+        }
+        if (s == S - 1 && S_pad > S) {
+            for (int sp = S; sp < S_pad; ++sp) {
+                signed char* pr = out_i8 + ((size_t)bh * S_pad + sp) * 64;
+                for (int d = 0; d < 64; ++d) pr[d] = 0;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void fa_quant_v_tiles64_d64(
+    const float* __restrict__ V,
+    signed char* __restrict__ v_i8,
+    float* __restrict__ v_scale,
+    int B, int Sk, int Hkv, int num_bc
+) {
+    int bh_bc = blockIdx.x;
+    if (bh_bc >= B * Hkv * num_bc) return;
+    int bc_idx = bh_bc % num_bc;
+    int bh = bh_bc / num_bc;
+    int b = bh / Hkv;
+    int h = bh - b * Hkv;
+    int d = threadIdx.x;
+    int k0 = bc_idx * 64;
+
+    const float* base = V + ((size_t)b * Sk * Hkv + h) * 64 + d;
+    size_t stride = (size_t)Hkv * 64;
+
+    float vals[64];
+    float amax = 0.0f;
+    for (int j = 0; j < 64; ++j) {
+        int kj = k0 + j;
+        float vv = (kj < Sk) ? base[(size_t)kj * stride] : 0.0f;
+        vals[j] = vv;
+        amax = fmaxf(amax, fabsf(vv));
+    }
+    float sc = fmaxf(amax * (1.0f / 127.0f), 1e-20f);
+    float inv = 1.0f / sc;
+    v_scale[(size_t)bh_bc * 64 + d] = sc;
+
+    signed char* out = v_i8 + ((size_t)bh_bc * 64 + d) * 64;
+    int* out_i = (int*)out;
+    for (int j4 = 0; j4 < 16; ++j4) {
+        int j = j4 * 4;
+        int q0 = max(-127, min(127, __float2int_rn(vals[j + 0] * inv))) & 0xff;
+        int q1 = max(-127, min(127, __float2int_rn(vals[j + 1] * inv))) & 0xff;
+        int q2 = max(-127, min(127, __float2int_rn(vals[j + 2] * inv))) & 0xff;
+        int q3 = max(-127, min(127, __float2int_rn(vals[j + 3] * inv))) & 0xff;
+        out_i[j4] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 3)
+flash_attn_dp4a_d64(
+    const signed char* __restrict__ Q8,
+    const float* __restrict__ Qs,
+    const float* __restrict__ Qbias,
+    const signed char* __restrict__ K8,
+    const float* __restrict__ Ks,
+    const signed char* __restrict__ V8,
+    const float* __restrict__ Vs,
+    float* __restrict__ O,
+    float* __restrict__ LSE,
+    int B, int Hq, int Hkv, int Sq, int Sk, int Sq_pad, int Sk_pad, int num_bc,
+    float scale_log2,
+    int causal, long long causal_shift, long long window, long long q_g_lo, long long k_g_lo
+) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int ty = lane >> 4;
+    const int tx = lane & 15;
+
+    const int q_block = blockIdx.x;
+    const int bh = blockIdx.y;
+    const int b = bh / Hq;
+    const int hq = bh - b * Hq;
+    const int hkv = hq / (Hq / Hkv);
+    const int bh_kv = b * Hkv + hkv;
+    const int q_base = q_block * 64;
+    if (q_base >= Sq) return;
+
+    __shared__ __align__(16) signed char sm_Q[64 * 80];
+    __shared__ __align__(16) signed char sm_K[64 * 80];
+    __shared__ __align__(16) signed char sm_V[64 * 80];
+    __shared__ __align__(16) signed char sm_P[64 * 80];
+    __shared__ float sm_kscale[64];
+    __shared__ float sm_vscale[64];
+    __shared__ float sm_pscale[64];
+
+    const float NEG_INF = __int_as_float((int)0xff800000);
+
+    {
+        const int4* Q4 = (const int4*)(Q8 + ((size_t)bh * Sq_pad + q_base) * 64);
+        int r = tid >> 2;
+        int c16 = tid & 3;
+        *(int4*)(sm_Q + r * 80 + c16 * 16) = (q_base + r < Sq) ? Q4[r * 4 + c16] : make_int4(0, 0, 0, 0);
+    }
+
+    float q_sc[4];
+    float m_run[4], l_run[4];
+    float o_acc[4][4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        int qr = q_base + warp * 8 + ty + r * 2;
+        q_sc[r] = (qr < Sq) ? (Qs[(size_t)bh * Sq + qr] * scale_log2) : 0.0f;
+        m_run[r] = NEG_INF;
+        l_run[r] = 0.0f;
+        #pragma unroll
+        for (int di = 0; di < 4; ++di) o_acc[r][di] = 0.0f;
+    }
+    __syncthreads();
+
+    int q_end_row = min(q_base + 63, Sq - 1);
+    long long qg_lo_b = q_g_lo + (long long)q_base;
+    long long qg_hi_b = q_g_lo + (long long)q_end_row;
+    long long k_min_local = 0;
+    long long k_max_local = (long long)Sk - 1;
+    if (window >= 0) {
+        long long wlo = qg_lo_b - window - k_g_lo;
+        if (wlo > k_min_local) k_min_local = wlo;
+        long long whi = qg_hi_b + window - k_g_lo;
+        if (whi < k_max_local) k_max_local = whi;
+    }
+    if (causal) {
+        long long chi = qg_hi_b + causal_shift - k_g_lo;
+        if (chi < k_max_local) k_max_local = chi;
+    }
+    int bc_lo = (k_min_local <= 0) ? 0 : (int)(k_min_local / 64);
+    int bc_hi = (k_max_local < 0) ? -1 : (int)(min(k_max_local, (long long)(Sk - 1)) / 64);
+
+    for (int bc = bc_lo; bc <= bc_hi; ++bc) {
+        int k_base = bc * 64;
+        {
+            const int4* K4 = (const int4*)(K8 + ((size_t)bh_kv * Sk_pad + k_base) * 64);
+            const int4* V4 = (const int4*)(V8 + ((size_t)bh_kv * num_bc + bc) * 64 * 64);
+            int r = tid >> 2;
+            int c16 = tid & 3;
+            *(int4*)(sm_K + r * 80 + c16 * 16) = (k_base + r < Sk) ? K4[r * 4 + c16] : make_int4(0, 0, 0, 0);
+            *(int4*)(sm_V + r * 80 + c16 * 16) = V4[tid];
+            if (tid < 64) {
+                sm_kscale[tid] = (k_base + tid < Sk) ? Ks[(size_t)bh_kv * Sk + k_base + tid] : 0.0f;
+                sm_vscale[tid] = Vs[((size_t)bh_kv * num_bc + bc) * 64 + tid];
+            }
+        }
+        __syncthreads();
+
+        int s_acc[4][4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) s_acc[r][c] = 0;
+        }
+        #pragma unroll 4
+        for (int k16 = 0; k16 < 4; ++k16) {
+            int4 qv[4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                qv[r] = *(const int4*)(sm_Q + (warp * 8 + ty + r * 2) * 80 + k16 * 16);
+            }
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                int kc = tx + c * 16;
+                int4 kv = *(const int4*)(sm_K + kc * 80 + k16 * 16);
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    s_acc[r][c] = fa_dp4a_s8(qv[r].x, kv.x, s_acc[r][c]);
+                    s_acc[r][c] = fa_dp4a_s8(qv[r].y, kv.y, s_acc[r][c]);
+                    s_acc[r][c] = fa_dp4a_s8(qv[r].z, kv.z, s_acc[r][c]);
+                    s_acc[r][c] = fa_dp4a_s8(qv[r].w, kv.w, s_acc[r][c]);
+                }
+            }
+        }
+
+        float alphas[4];
+        const bool fast_unmasked = (!causal) && (window < 0) && (k_base + 63 < Sk);
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            int sm_row = warp * 8 + ty + r * 2;
+            int qr = q_base + sm_row;
+            float sc_r = q_sc[r];
+            float sv[4];
+            float rm = NEG_INF;
+            unsigned int vmask = 0u;
+            bool local_any = false;
+            if (fast_unmasked) {
+                bool qv_ok = (qr < Sq);
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    float val = qv_ok ? ((float)s_acc[r][c] * sc_r * sm_kscale[tx + c * 16]) : NEG_INF;
+                    sv[c] = val;
+                    if (qv_ok) {
+                        vmask |= (1u << c);
+                        local_any = true;
+                        if (val > rm) rm = val;
+                    }
+                }
+            } else {
+                long long qi = q_g_lo + (long long)qr;
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    int kc = k_base + tx + c * 16;
+                    long long kj = k_g_lo + (long long)kc;
+                    bool vis = (qr < Sq) && (kc < Sk)
+                        && !(causal && kj > qi + causal_shift)
+                        && !(window >= 0 && (kj + window < qi || kj > qi + window));
+                    float val = vis ? ((float)s_acc[r][c] * sc_r * sm_kscale[tx + c * 16]) : NEG_INF;
+                    sv[c] = val;
+                    if (vis) {
+                        vmask |= (1u << c);
+                        local_any = true;
+                        if (val > rm) rm = val;
+                    }
+                }
+            }
+            rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 8));
+            rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 4));
+            rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 2));
+            rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 1));
+            unsigned int any_i = local_any ? 1u : 0u;
+            any_i |= __shfl_xor_sync(0xffffffff, any_i, 8);
+            any_i |= __shfl_xor_sync(0xffffffff, any_i, 4);
+            any_i |= __shfl_xor_sync(0xffffffff, any_i, 2);
+            any_i |= __shfl_xor_sync(0xffffffff, any_i, 1);
+            bool had_tile = (any_i != 0u);
+
+            float m_old = m_run[r];
+            float m_new = had_tile ? ((m_old == NEG_INF || rm > m_old) ? rm : m_old) : m_old;
+            float alpha = (!had_tile || m_old == NEG_INF) ? (had_tile ? 0.0f : 1.0f) : fa_ex2_approx(m_old - m_new);
+            alphas[r] = alpha;
+            m_run[r] = m_new;
+
+            float p_max = had_tile ? fa_ex2_approx(rm - m_new) : 0.0f;
+            float p_sc = fmaxf(p_max * (1.0f / 127.0f), 1e-30f);
+            float p_inv = (p_max > 0.0f) ? (127.0f / p_max) : 0.0f;
+            if (tx == 0) sm_pscale[sm_row] = had_tile ? p_sc : 0.0f;
+
+            float lp = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                int kc_local = tx + c * 16;
+                float pv = (vmask & (1u << c)) ? fa_ex2_approx(sv[c] - m_new) : 0.0f;
+                lp += pv;
+                int q = max(0, min(127, __float2int_rn(pv * p_inv)));
+                sm_P[sm_row * 80 + kc_local] = (signed char)q;
+            }
+            lp += __shfl_xor_sync(0xffffffff, lp, 8);
+            lp += __shfl_xor_sync(0xffffffff, lp, 4);
+            lp += __shfl_xor_sync(0xffffffff, lp, 2);
+            lp += __shfl_xor_sync(0xffffffff, lp, 1);
+            l_run[r] = l_run[r] * alpha + lp;
+        }
+        __syncthreads();
+
+        int pv_acc[4][4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            #pragma unroll
+            for (int di = 0; di < 4; ++di) pv_acc[r][di] = 0;
+        }
+        #pragma unroll 4
+        for (int k16 = 0; k16 < 4; ++k16) {
+            int4 pv[4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                pv[r] = *(const int4*)(sm_P + (warp * 8 + ty + r * 2) * 80 + k16 * 16);
+            }
+            #pragma unroll
+            for (int di = 0; di < 4; ++di) {
+                int d_idx = tx + di * 16;
+                int4 vv = *(const int4*)(sm_V + d_idx * 80 + k16 * 16);
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    pv_acc[r][di] = fa_dp4a_s8(pv[r].x, vv.x, pv_acc[r][di]);
+                    pv_acc[r][di] = fa_dp4a_s8(pv[r].y, vv.y, pv_acc[r][di]);
+                    pv_acc[r][di] = fa_dp4a_s8(pv[r].z, vv.z, pv_acc[r][di]);
+                    pv_acc[r][di] = fa_dp4a_s8(pv[r].w, vv.w, pv_acc[r][di]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            int sm_row = warp * 8 + ty + r * 2;
+            float psc = sm_pscale[sm_row];
+            float al = alphas[r];
+            #pragma unroll
+            for (int di = 0; di < 4; ++di) {
+                int d_idx = tx + di * 16;
+                o_acc[r][di] = o_acc[r][di] * al + (float)pv_acc[r][di] * (psc * sm_vscale[d_idx]);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        int qr = q_base + warp * 8 + ty + r * 2;
+        if (qr < Sq) {
+            float inv_l = (l_run[r] > 1e-38f) ? (1.0f / l_run[r]) : 0.0f;
+            float* orow = O + (((size_t)b * Sq + qr) * Hq + hq) * 64;
+            #pragma unroll
+            for (int di = 0; di < 4; ++di) orow[tx + di * 16] = o_acc[r][di] * inv_l;
+            if (LSE && tx == 0) {
+                float qb = Qbias ? Qbias[(size_t)bh * Sq + qr] : 0.0f;
+                LSE[(size_t)bh * Sq + qr] = (l_run[r] > 1e-38f)
+                    ? (m_run[r] * 0.69314718056f + logf(l_run[r]) + qb)
+                    : NEG_INF;
+            }
+        }
+    }
+}
+
 // ==================== Zero-Spill DP4A Q4_K / Q6_K GEMM (sm_61+) ====================
 __device__ __forceinline__ int mmq_dp4a_s8(int a, int b, int c) {
     int r;
@@ -6282,6 +6653,190 @@ pub fn dp4a_attn_supported(dev: &candle_core::Device) -> bool {
 /// Fused register-tiled Pascal `__dp4a` FlashAttention for `head_dim == 128` (`sm_61..74`).
 /// Zero intermediate `S`/`P` global DRAM round-trips; returns `(out_f32 [B, Sq, Hq, 128], lse_f32 [B, Hq, Sq, 1])`.
 #[allow(clippy::too_many_arguments)]
+
+struct NanToNumOp { maxv: f32 }
+impl CustomOp1 for NanToNumOp {
+    fn name(&self) -> &'static str { "nan_to_num" }
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("nan_to_num: cuda only")
+    }
+    fn cuda_fwd(&self, x: &CudaStorage, xl: &Layout) -> Result<(CudaStorage, Shape)> {
+        need_contig(xl, "nan_to_num x")?;
+        let n = xl.shape().elem_count();
+        let dev = x.device().clone();
+        let func = dev.get_or_load_custom_func("nan_to_num_k", MODULE, ptx_for(&dev)?)?;
+        let out = alloc_out(&dev, x.dtype(), n)?;
+        let (ip, op) = (dev_ptr(x, xl)?, out_ptr(&out)?);
+        let (kind, nu, mv) = (kind_of(x.dtype())?, n as u64, self.maxv);
+        let mut b = func.builder();
+        b.arg(&ip).arg(&op).arg(&kind).arg(&nu).arg(&mv);
+        unsafe { b.launch(grid_for(n)) }.w()?;
+        Ok((out, xl.shape().clone()))
+    }
+}
+
+pub fn nan_to_num(x: &Tensor) -> Result<Tensor> {
+    let maxv = match x.dtype() {
+        DType::F16 => 65504.0f32,
+        DType::BF16 => 3.38e38f32,
+        _ => 3.4e38f32,
+    };
+    if x.device().is_cuda() {
+        return x.contiguous()?.apply_op1_no_bwd(&NanToNumOp { maxv });
+    }
+    let clean = x.eq(x)?.where_cond(x, &x.zeros_like()?)?;
+    clean.clamp(-(maxv as f64), maxv as f64)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn flash_attn_dp4a_d64_lse(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f32,
+    causal: bool,
+    window: Option<usize>,
+    q_global_offset: usize,
+    k_global_offset: usize,
+    full_sq: usize,
+    full_sk: usize,
+) -> Result<(Tensor, Tensor)> {
+    use candle_core::cuda_backend::cudarc::driver::{DevicePtr, DevicePtrMut};
+
+    let (b, sq, hq, d) = q.dims4()?;
+    let (bk_d, sk, hkv, dk) = k.dims4()?;
+    let (bv_d, sv, hv, dv) = v.dims4()?;
+    if d != 64 || dk != 64 || dv != 64 || b != bk_d || b != bv_d || sk != sv || hkv != hv || hkv == 0 || hq % hkv != 0 {
+        candle_core::bail!("flash_attn_dp4a_d64 expects d=64 matching shapes: q={:?}, k={:?}, v={:?}", q.dims(), k.dims(), v.dims());
+    }
+    let dev_wrap = q.device();
+    if sq == 0 || sk == 0 {
+        let out = Tensor::zeros((b, sq, hq, d), DType::F32, dev_wrap)?;
+        let lse = Tensor::full(f32::NEG_INFINITY, (b, hq, sq, 1), dev_wrap)?;
+        return Ok((out, lse));
+    }
+
+    let q_f32 = q.to_dtype(DType::F32)?.contiguous()?;
+    let k_f32 = k.to_dtype(DType::F32)?.contiguous()?;
+    let v_f32 = v.to_dtype(DType::F32)?.contiguous()?;
+
+    let candle_core::Device::Cuda(cdev) = dev_wrap.clone() else {
+        candle_core::bail!("flash_attn_dp4a_d64 requires CUDA");
+    };
+    let stream = cdev.cuda_stream();
+    let ptx = ptx_for(&cdev)?;
+
+    let sq_pad = (sq + 63) & !63;
+    let sk_pad = (sk + 63) & !63;
+    let num_bc = sk.div_ceil(64);
+    let bh_q = b * hq;
+    let bh_kv = b * hkv;
+    let scale_log2 = scale * std::f32::consts::LOG2_E;
+    let causal_shift = full_sk as isize - full_sq as isize;
+
+    let mut k_mean = unsafe { cdev.alloc::<f32>(bh_kv * 64)? };
+    let mut q_i8 = unsafe { cdev.alloc::<u8>(bh_q * sq_pad * 64)? };
+    let mut q_sc = unsafe { cdev.alloc::<f32>(bh_q * sq)? };
+    let mut q_bias = unsafe { cdev.alloc::<f32>(bh_q * sq)? };
+    let mut k_i8 = unsafe { cdev.alloc::<u8>(bh_kv * sk_pad * 64)? };
+    let mut k_sc = unsafe { cdev.alloc::<f32>(bh_kv * sk)? };
+    let mut v_i8 = unsafe { cdev.alloc::<u8>(bh_kv * num_bc * 64 * 64)? };
+    let mut v_sc = unsafe { cdev.alloc::<f32>(bh_kv * num_bc * 64)? };
+
+    let out = Tensor::zeros((b, sq, hq, 64), DType::F32, dev_wrap)?;
+    let lse = Tensor::full(f32::NEG_INFINITY, (b, hq, sq, 1), dev_wrap)?;
+
+    let (bi, sqi, ski, hqi, hkvi, di, sqpi, skpi, nbci) = (
+        b as i32, sq as i32, sk as i32, hq as i32, hkv as i32, 64i32,
+        sq_pad as i32, sk_pad as i32, num_bc as i32,
+    );
+
+    {
+        let (st_k, lk) = k_f32.storage_and_layout();
+        let (st_q, lq) = q_f32.storage_and_layout();
+        let (Storage::Cuda(ck), Storage::Cuda(cq)) = (&*st_k, &*st_q) else { unreachable!() };
+        let kp_in = dev_ptr(ck, lk)?;
+        let qp_in = dev_ptr(cq, lq)?;
+        {
+            let f_km = cdev.get_or_load_custom_func("fa_k_mean_bshd", MODULE, ptx)?;
+            let (kmp, _) = k_mean.device_ptr_mut(&stream);
+            let mut b1 = f_km.builder();
+            b1.arg(&kp_in).arg(&kmp).arg(&bi).arg(&ski).arg(&hkvi).arg(&di);
+            unsafe { b1.launch(LaunchConfig { grid_dim: ((bh_kv * 64).min(65535) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+        }
+        {
+            let f_qk = cdev.get_or_load_custom_func("fa_quant_qk_bshd_d64", MODULE, ptx)?;
+            let (kmp, _) = k_mean.device_ptr(&stream);
+            let (ki8p, _) = k_i8.device_ptr_mut(&stream);
+            let (kscp, _) = k_sc.device_ptr_mut(&stream);
+            let null_bias: u64 = 0;
+            let (sub1, cmp0, z0) = (1i32, 0i32, 0.0f32);
+            let mut bk = f_qk.builder();
+            bk.arg(&kp_in).arg(&kmp).arg(&ki8p).arg(&kscp).arg(&null_bias)
+              .arg(&bi).arg(&ski).arg(&hkvi).arg(&hkvi).arg(&skpi)
+              .arg(&sub1).arg(&cmp0).arg(&z0);
+            unsafe { bk.launch(LaunchConfig { grid_dim: ((bh_kv * sk).div_ceil(8).max(1) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+
+            let (qi8p, _) = q_i8.device_ptr_mut(&stream);
+            let (qscp, _) = q_sc.device_ptr_mut(&stream);
+            let (qbp, _) = q_bias.device_ptr_mut(&stream);
+            let (sub0, cmp1) = (0i32, 1i32);
+            let mut bq = f_qk.builder();
+            bq.arg(&qp_in).arg(&kmp).arg(&qi8p).arg(&qscp).arg(&qbp)
+              .arg(&bi).arg(&sqi).arg(&hqi).arg(&hkvi).arg(&sqpi)
+              .arg(&sub0).arg(&cmp1).arg(&scale);
+            unsafe { bq.launch(LaunchConfig { grid_dim: ((bh_q * sq).div_ceil(8).max(1) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+        }
+    }
+    drop(q_f32);
+    drop(k_f32);
+    drop(k_mean);
+
+    {
+        let (st_v, lv) = v_f32.storage_and_layout();
+        let Storage::Cuda(cv) = &*st_v else { unreachable!() };
+        let vp_in = dev_ptr(cv, lv)?;
+        let f_qv = cdev.get_or_load_custom_func("fa_quant_v_tiles64_d64", MODULE, ptx)?;
+        let (vi8p, _) = v_i8.device_ptr_mut(&stream);
+        let (vscp, _) = v_sc.device_ptr_mut(&stream);
+        let mut bv = f_qv.builder();
+        bv.arg(&vp_in).arg(&vi8p).arg(&vscp).arg(&bi).arg(&ski).arg(&hkvi).arg(&nbci);
+        unsafe { bv.launch(LaunchConfig { grid_dim: ((bh_kv * num_bc).max(1) as u32, 1, 1), block_dim: (64, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+    }
+    drop(v_f32);
+
+    {
+        let f_fa = cdev.get_or_load_custom_func("flash_attn_dp4a_d64", MODULE, ptx)?;
+        let (qi8p, _) = q_i8.device_ptr(&stream);
+        let (qscp, _) = q_sc.device_ptr(&stream);
+        let (qbp, _) = q_bias.device_ptr(&stream);
+        let (ki8p, _) = k_i8.device_ptr(&stream);
+        let (kscp, _) = k_sc.device_ptr(&stream);
+        let (vi8p, _) = v_i8.device_ptr(&stream);
+        let (vscp, _) = v_sc.device_ptr(&stream);
+        let (st_o, lo) = out.storage_and_layout();
+        let (st_l, ll) = lse.storage_and_layout();
+        let (Storage::Cuda(co), Storage::Cuda(cl)) = (&*st_o, &*st_l) else { unreachable!() };
+        let op = dev_ptr(co, lo)?;
+        let lp = dev_ptr(cl, ll)?;
+        let causal_i = if causal { 1i32 } else { 0i32 };
+        let cs_l = causal_shift as i64;
+        let win_l = window.map(|w| w as i64).unwrap_or(-1i64);
+        let (qg_l, kg_l) = (q_global_offset as i64, k_global_offset as i64);
+
+        let mut bf = f_fa.builder();
+        bf.arg(&qi8p).arg(&qscp).arg(&qbp)
+          .arg(&ki8p).arg(&kscp).arg(&vi8p).arg(&vscp)
+          .arg(&op).arg(&lp)
+          .arg(&bi).arg(&hqi).arg(&hkvi).arg(&sqi).arg(&ski).arg(&sqpi).arg(&skpi).arg(&nbci)
+          .arg(&scale_log2).arg(&causal_i).arg(&cs_l).arg(&win_l).arg(&qg_l).arg(&kg_l);
+        unsafe { bf.launch(LaunchConfig { grid_dim: (sq.div_ceil(64).max(1) as u32, bh_q as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+    }
+
+    Ok((out, lse))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn flash_attn_dp4a_d128_lse(
     q: &Tensor,
     k: &Tensor,
@@ -7719,7 +8274,7 @@ mod int8_dp4a_tests {
     #[test]
     fn test_sm61_int8_dp4a_parity_and_bench() -> anyhow::Result<()> {
         use candle_core::Device;
-        let dev = Device::new_cuda(0)?;
+        let dev = candle_core::Device::new_cuda(0)?;
         let cc = crate::attn8::arch_of_device(&dev).map(|(_, c)| c).unwrap_or(0);
         println!("[int8_dp4a test] device cc=sm_{}", cc);
 
@@ -7985,4 +8540,39 @@ mod quant_telemetry_tests {
         Ok(())
     }
 
+
+    #[test]
+    fn test_flash_attn_dp4a_d64_tails() -> Result<()> {
+        let dev = candle_core::Device::new_cuda(0)?;
+        if !dp4a_attn_supported(&dev) { return Ok(()); }
+        let cases = [(1usize, 1usize), (63, 63), (65, 65), (17, 65), (129, 63)];
+        for (sq, sk) in cases {
+            let q = Tensor::randn(0f32, 0.5f32, (1, sq, 4, 64), &dev)?;
+            let k = Tensor::randn(0f32, 0.5f32, (1, sk, 4, 64), &dev)?;
+            let v = Tensor::randn(0f32, 0.5f32, (1, sk, 4, 64), &dev)?;
+            let scale = 1.0f32 / 8.0f32;
+            let (out, _lse) = flash_attn_dp4a_d64_lse(&q, &k, &v, scale, false, None, 0, 0, sq, sk)?;
+            // F32 reference
+            let qt = q.transpose(1, 2)?.contiguous()?;
+            let kt = k.transpose(1, 2)?.contiguous()?.transpose(2, 3)?.contiguous()?;
+            let vt = v.transpose(1, 2)?.contiguous()?;
+            let sc = (qt.matmul(&kt)? * (scale as f64))?;
+            let pr = candle_nn::ops::softmax_last_dim(&sc)?;
+            let rref = pr.matmul(&vt)?.transpose(1, 2)?.contiguous()?;
+            let ov = out.flatten_all()?.to_vec1::<f32>()?;
+            let rv = rref.flatten_all()?.to_vec1::<f32>()?;
+            let (mut dot, mut no, mut nr, mut nans) = (0f64, 0f64, 0f64, 0usize);
+            for (&a, &b) in ov.iter().zip(&rv) {
+                if !a.is_finite() { nans += 1; }
+                dot += a as f64 * b as f64;
+                no += a as f64 * a as f64;
+                nr += b as f64 * b as f64;
+            }
+            let cos = dot / (no.sqrt() * nr.sqrt());
+            println!("[FA_D64_TAIL sq={sq} sk={sk}] nans={nans} cos={cos:.6}");
+            assert_eq!(nans, 0);
+            assert!(cos >= 0.999, "d64 cos below 0.999: {cos}");
+        }
+        Ok(())
+    }
 }

@@ -263,7 +263,10 @@ impl H3VideoVae {
         let sb = self.tile_batch;
         let mut xs: Vec<Tensor> = (0..n.div_ceil(sb)).map(|k| x.narrow(0, k * sb, sb.min(n - k * sb))).collect::<candle_core::Result<_>>()?;
         let tables: Vec<Tensor> = xs.iter().map(|xb| rope.repeat((1, xb.dim(0).unwrap(), 1))).collect::<candle_core::Result<_>>()?;
-        for blk in &dec.blocks {
+        let prof = std::env::var("H3_VAE_TILE_PROF").map(|v| v == "1").unwrap_or(false);
+        let (mut t_qkv, mut t_rope, mut t_attn, mut t_nan, mut t_out, mut t_w1, t_sw, mut t_w2, mut t_res) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
+        let sync = |d: &Device| { let _ = d.synchronize(); };
+        for (li, blk) in dec.blocks.iter().enumerate() {
             let pqkv = blk.qkv.prepare(blk.qkv.fetch(&self.dev)?, &self.dev, dt)?;
             let pout = blk.out.prepare(blk.out.fetch(&self.dev)?, &self.dev, dt)?;
             let pw1 = blk.w1.prepare(blk.w1.fetch(&self.dev)?, &self.dev, dt)?;
@@ -271,22 +274,45 @@ impl H3VideoVae {
             for (xb, tab) in xs.iter_mut().zip(&tables) {
                 let b = xb.dim(0)?;
                 let flat = xb.reshape((b * s, dim))?;
+                let p0 = if prof && li >= 1 && li <= 4 { sync(&self.dev); Some(std::time::Instant::now()) } else { None };
                 let qkv = blk.qkv.run(&ops::rms_norm(&flat, Some(&blk.norm1), 1e-5)?, &pqkv, usize::MAX)?;
+                let p1 = p0.map(|t| { sync(&self.dev); t_qkv += t.elapsed().as_secs_f64(); std::time::Instant::now() });
                 let (heads, hd) = (32usize, 64usize);
                 let norm = Some((None, 1e-5f32));
                 let q = kernels::qk_norm_rope_strided(&qkv, 0, 3 * hd, heads, hd, norm, Some(tab), 48, dt)?;
                 let k = kernels::qk_norm_rope_strided(&qkv, hd, 3 * hd, heads, hd, norm, Some(tab), 48, dt)?;
                 let v = qkv.reshape((b * s, heads, 3 * hd))?.narrow(2, 2 * hd, hd)?.contiguous()?;
                 let r = |t: Tensor| t.reshape((b, s, heads, hd));
-                let o = ops::attention(&r(q)?, &r(k)?, &r(v)?, false)?.reshape((b * s, dim))?;
-                let o = nan_to_num(&o)?;
+                let p2 = p1.map(|t| { sync(&self.dev); t_rope += t.elapsed().as_secs_f64(); std::time::Instant::now() });
+                let (qq, kk, vv) = (r(q)?, r(k)?, r(v)?);
+                let dp4a_mode = std::env::var("H3_ATTN_DP4A").unwrap_or_else(|_| "auto".to_string());
+                let use_fa64 = !matches!(dp4a_mode.trim(), "0" | "false" | "off")
+                    && matches!(dp4a_mode.trim(), "" | "flash" | "1" | "auto")
+                    && kernels::dp4a_attn_supported(&self.dev);
+                let o = if use_fa64 {
+                    let scale = 1.0 / (hd as f32).sqrt();
+                    let (o_f32, _) = kernels::flash_attn_dp4a_d64_lse(&qq, &kk, &vv, scale, false, None, 0, 0, s, s)?;
+                    o_f32.to_dtype(dt)?.reshape((b * s, dim))?
+                } else {
+                    ops::attention(&qq, &kk, &vv, false)?.reshape((b * s, dim))?
+                };
+                let p3 = p2.map(|t| { sync(&self.dev); t_attn += t.elapsed().as_secs_f64(); std::time::Instant::now() });
+                let o = kernels::nan_to_num(&o)?;
+                let p4 = p3.map(|t| { sync(&self.dev); t_nan += t.elapsed().as_secs_f64(); std::time::Instant::now() });
                 let o = blk.out.run(&o, &pout, usize::MAX)?;
+                let p5 = p4.map(|t| { sync(&self.dev); t_out += t.elapsed().as_secs_f64(); std::time::Instant::now() });
                 let flat = (flat + o.broadcast_mul(&blk.scale1)?)?;
-                let hdn = blk.w1.run(&ops::rms_norm(&flat, Some(&blk.norm2), 1e-5)?, &pw1, usize::MAX)?;
-                let ff = blk.w2.run(&ops::swiglu(&hdn)?, &pw2, usize::MAX)?;
+                let p6 = p5.map(|t| { sync(&self.dev); t_res += t.elapsed().as_secs_f64(); std::time::Instant::now() });
+                let sw = blk.w1.run_swiglu_split(&ops::rms_norm(&flat, Some(&blk.norm2), 1e-5)?, &pw1, usize::MAX)?;
+                let p7 = p6.map(|t| { sync(&self.dev); t_w1 += t.elapsed().as_secs_f64(); std::time::Instant::now() });
+                let p8 = p7;
+                let ff = blk.w2.run(&sw, &pw2, usize::MAX)?;
+                let p9 = p8.map(|t| { sync(&self.dev); t_w2 += t.elapsed().as_secs_f64(); std::time::Instant::now() });
                 *xb = (flat + ff.broadcast_mul(&blk.scale2)?)?.reshape((b, s, dim))?;
+                if let Some(t) = p9 { sync(&self.dev); t_res += t.elapsed().as_secs_f64(); }
             }
         }
+        let t_post = if prof { sync(&self.dev); Some(std::time::Instant::now()) } else { None };
         let mut out = vec![];
         for xb in xs {
             let b = xb.dim(0)?;
@@ -297,6 +323,16 @@ impl H3VideoVae {
             let y = y.reshape((b, 3, t * RATIO_T, h * RATIO, w * RATIO))?.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
             for i in 0..b {
                 out.push(CpuVid::from_tensor(&y.get(i)?)?);
+            }
+        }
+        if let Some(tp) = t_post {
+            let post_s = tp.elapsed().as_secs_f64();
+            let scale = dec.blocks.len() as f64 / 4.0;
+            eprintln!("[VAE_TILE_PROF] n={n} s={s} dt={dt:?} (extrap 36L): qkv={:.3}s rope={:.3}s attn={:.3}s nan={:.3}s out={:.3}s w1={:.3}s sw={:.3}s w2={:.3}s res={:.3}s post+cpu={:.3}s (4L sum={:.3}s)",
+                t_qkv*scale, t_rope*scale, t_attn*scale, t_nan*scale, t_out*scale, t_w1*scale, t_sw*scale, t_w2*scale, t_res*scale, post_s,
+                t_qkv+t_rope+t_attn+t_nan+t_out+t_w1+t_sw+t_w2+t_res);
+            if std::env::var("H3_VAE_TILE_PROF_EXIT").map(|v| v == "1").unwrap_or(false) {
+                std::process::exit(0);
             }
         }
         Ok(out)
@@ -387,16 +423,6 @@ impl H3VideoVae {
 }
 
 
-fn nan_to_num(x: &Tensor) -> Result<Tensor> {
-    let max = match x.dtype() {
-        DType::F16 => 65504.0,
-        DType::BF16 => 3.38e38,
-        _ => 3.4e38,
-    };
-    let clean = x.eq(x)?.where_cond(x, &x.zeros_like()?)?;
-    Ok(clean.clamp(-max, max)?)
-}
-
 /// ViT3D rope: coords in [-1, 1] per axis, 8 freqs per axis (base 100), angle * 2pi; suffix
 /// tokens at 0. Returns `[2, S, 24]` cos/sin rounded to the compute dtype.
 fn decoder_rope(t: usize, h: usize, w: usize, dev: &Device, dt: DType) -> Result<Tensor> {
@@ -430,9 +456,13 @@ pub fn split_tiles(len: usize) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
     if TILE >= len {
         return (vec![0], vec![len], vec![]);
     }
+    let omin = std::env::var("H3_VAE_TILE_OVERLAP_MIN")
+        .ok().and_then(|v| v.parse::<usize>().ok())
+        .map(|v| v.clamp(16, 128) & !15)
+        .unwrap_or(TILE_OVERLAP_MIN);
     let mut n = len.div_ceil(TILE);
     let (mut overlaps, remaining) = loop {
-        let ov = vec![TILE_OVERLAP_MIN; n - 1];
+        let ov = vec![omin; n - 1];
         let r = (TILE * n) as i64 - ov.iter().sum::<usize>() as i64 - len as i64;
         if r < 0 {
             n += 1;

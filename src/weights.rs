@@ -1580,6 +1580,30 @@ impl QLinear {
         }
     }
 
+    /// `swiglu(self(x))` for non-interleaved `(gate, up)` weights, fusing SiLU+mul into the int8 DP4A epilogue.
+    pub fn run_swiglu_split(&self, x: &Tensor, p: &Prepared, chunk: usize) -> Result<Tensor> {
+        if !self.interleaved && self.loras.is_empty() && (self.out_features / 2) % 4 == 0 {
+            if let Prepared::Int8(raw) = p {
+                let k = x.dim(D::Minus1)?;
+                let rows = x.elem_count() / k;
+                let x2 = x.reshape((rows, k))?;
+                let dev = x.device();
+                let fuse = matches!(self.fmt, QFormat::Int8 { convrot: Some(g) } | QFormat::AsymW4A8 { convrot: Some(g), .. } | QFormat::AmpereW4A8Preswizzled { convrot: Some(g), .. } if kernels::can_fuse_rotation_dev(dev, k, g));
+                let xr = match self.fmt {
+                    QFormat::Int8 { convrot: Some(g) } | QFormat::AsymW4A8 { convrot: Some(g), .. } | QFormat::AmpereW4A8Preswizzled { convrot: Some(g), .. } if !fuse => rotate_activation(&x2, g)?,
+                    _ => x2,
+                };
+                let scale = match &raw.bs { Some(s) => s.clone(), None => self.scale.as_ref().unwrap().get(dev)? };
+                let _ = chunk;
+                let y = kernels::int8_linear_ex(&xr, &raw.w, &scale, self.bias.as_ref(), x.dtype(), true, fuse)?;
+                let mut od = x.dims().to_vec();
+                *od.last_mut().unwrap() = self.out_features / 2;
+                return Ok(y.reshape(od)?);
+            }
+        }
+        crate::ops::swiglu(&self.run(x, p, chunk)?)
+    }
+
     /// The fused int8 GEMM (sm_80+, bf16 activations, K % 64 == 0), `None` when it doesn't apply.
     fn try_gemm_s8(&self, x: &Tensor, raw: &Raw, swiglu: bool) -> Result<Option<Tensor>> {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

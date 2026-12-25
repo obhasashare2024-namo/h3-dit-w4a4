@@ -458,6 +458,21 @@ pub fn attention_2d_online_dp4a_lse(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn nan_to_num(x: &Tensor) -> Result<Tensor> {
+    let maxv = match x.dtype() { DType::F16 => 65504.0f64, DType::BF16 => 3.38e38f64, _ => 3.4e38f64 };
+    let clean = x.eq(x)?.where_cond(x, &x.zeros_like()?)?;
+    clean.clamp(-maxv, maxv)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn flash_attn_dp4a_d64_lse(
+    _q: &Tensor, _k: &Tensor, _v: &Tensor, _scale: f32, _causal: bool, _window: Option<usize>,
+    _q_global_offset: usize, _k_global_offset: usize, _full_sq: usize, _full_sk: usize,
+) -> Result<(Tensor, Tensor)> {
+    candle_core::bail!("flash_attn_dp4a_d64_lse requires cuda")
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn flash_attn_dp4a_d128_lse(
     _q: &Tensor, _k: &Tensor, _v: &Tensor, _scale: f32, _causal: bool, _window: Option<usize>,
     _q_global_offset: usize, _k_global_offset: usize, _full_sq: usize, _full_sk: usize,
