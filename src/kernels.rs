@@ -7030,7 +7030,7 @@ pub fn flash_attn_dp4a_d64_lse(
             let (kmp, _) = k_mean.device_ptr_mut(&stream);
             let mut b1 = f_km.builder();
             b1.arg(&kp_in).arg(&kmp).arg(&bi).arg(&ski).arg(&hkvi).arg(&di);
-            unsafe { b1.launch(LaunchConfig { grid_dim: ((bh_kv * 64).min(65535) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+            unsafe { b1.launch(LaunchConfig { grid_dim: (bh_kv.max(1) as u32, 1, 1), block_dim: (128, 8, 1), shared_mem_bytes: 0 }) }.w()?;
         }
         {
             let f_qk = cdev.get_or_load_custom_func("fa_quant_qk_bshd_d64", MODULE, ptx)?;
