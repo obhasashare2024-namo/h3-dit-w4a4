@@ -1425,6 +1425,7 @@ pub fn mmq_enabled() -> bool {
 pub enum Prepared {
     W4A4(Raw),
     Int8(Raw),
+    Int8Kn(Raw),
     Mmq(Raw),
     #[cfg(feature = "mlx")]
     Mlx(crate::apple::Int8Weight),
@@ -1432,6 +1433,22 @@ pub enum Prepared {
 }
 
 impl QLinear {
+    pub fn prepare_slot(&self, slot: usize, raw: Raw, dev: &Device, dtype: DType) -> Result<Prepared> {
+        let arch_cc = crate::attn8::arch_of_device(dev).map(|(_, cc)| cc).unwrap_or(0);
+        if arch_cc < 80 && dev.is_cuda() && w4a4_sm61_experimental() {
+            if matches!(&self.fmt, QFormat::AmpereW4A4Preswizzled { .. }) {
+                let s_grp = self.scale.as_ref().unwrap().get(dev)?;
+                if kernels::w4a4_opnn_enabled() && self.out_features % 32 == 0 && self.in_features % 256 == 0 {
+                    let (w_kn, row_scale) = kernels::unswizzle_ampere_w4a4_to_i8_slot_kn(slot, &raw.w, &s_grp, self.out_features, self.in_features)?;
+                    return Ok(Prepared::Int8Kn(Raw { w: w_kn, bs: Some(row_scale) }));
+                }
+                let (w_i8, row_scale) = kernels::unswizzle_ampere_w4a4_to_i8_slot(slot, &raw.w, &s_grp, self.out_features, self.in_features)?;
+                return Ok(Prepared::Int8(Raw { w: w_i8, bs: Some(row_scale) }));
+            }
+        }
+        self.prepare(raw, dev, dtype)
+    }
+
     pub fn prepare(&self, raw: Raw, dev: &Device, dtype: DType) -> Result<Prepared> {
         #[cfg(feature = "mlx")]
         if matches!(self.fmt, QFormat::Int8 { .. }) && dev.is_metal() && self.in_features % 64 == 0 {
@@ -1465,8 +1482,13 @@ impl QLinear {
             QFormat::AmpereW4A4Preswizzled { .. } if dev.is_cuda() && is_ampere => Prepared::W4A4(raw),
             QFormat::AmpereW4A4Preswizzled { .. } if dev.is_cuda() && !is_ampere && w4a4_sm61_experimental() => {
                 let s_grp = self.scale.as_ref().unwrap().get(dev)?;
-                let (w_i8, row_scale) = kernels::unswizzle_ampere_w4a4_to_i8_into(&raw.w, &s_grp, self.out_features, self.in_features)?;
-                Prepared::Int8(Raw { w: w_i8, bs: Some(row_scale) })
+                if kernels::w4a4_opnn_enabled() && self.out_features % 32 == 0 && self.in_features % 256 == 0 {
+                    let (w_kn, row_scale) = kernels::unswizzle_ampere_w4a4_to_i8_slot_kn(0, &raw.w, &s_grp, self.out_features, self.in_features)?;
+                    Prepared::Int8Kn(Raw { w: w_kn, bs: Some(row_scale) })
+                } else {
+                    let (w_i8, row_scale) = kernels::unswizzle_ampere_w4a4_to_i8_into(&raw.w, &s_grp, self.out_features, self.in_features)?;
+                    Prepared::Int8(Raw { w: w_i8, bs: Some(row_scale) })
+                }
             }
             QFormat::AmpereW4A8Preswizzled { .. } if dev.is_cuda() && is_ampere => Prepared::Int8(raw),
             QFormat::Int8 { .. } if int8_enabled() && dev.is_cuda() && (is_ampere || is_dp4a_int8) => {
@@ -1520,8 +1542,12 @@ impl QLinear {
                         let fuse = convrot.map(|g| kernels::can_fuse_rotation_dev(x.device(), pq.k, g)).unwrap_or(false);
                         if (convrot.is_none() || fuse) && pq.rotate == fuse && x.dims2().map(|(m, k)| m == pq.m && k == pq.k).unwrap_or(false) {
                             let s_grp = self.scale.as_ref().unwrap().get(x.device())?;
-                            let (w_i8, row_scale) = kernels::unswizzle_ampere_w4a4_to_i8_into(&raw.w, &s_grp, self.out_features, self.in_features)?;
                             AUDIT_DP4A_PQ_CALLS.fetch_add(1, Ordering::Relaxed);
+                            if kernels::w4a4_opnn_enabled() && self.out_features % 32 == 0 && self.in_features % 256 == 0 {
+                                let (w_kn, row_scale) = kernels::unswizzle_ampere_w4a4_to_i8_slot_kn(0, &raw.w, &s_grp, self.out_features, self.in_features)?;
+                                return Ok(kernels::int8_linear_prequant_opt(pq, &w_kn, &row_scale, self.bias.as_ref(), x.dtype(), true)?);
+                            }
+                            let (w_i8, row_scale) = kernels::unswizzle_ampere_w4a4_to_i8_into(&raw.w, &s_grp, self.out_features, self.in_features)?;
                             return Ok(kernels::int8_linear_prequant(pq, &w_i8, &row_scale, self.bias.as_ref(), x.dtype())?);
                         }
                     }
@@ -1537,7 +1563,8 @@ impl QLinear {
             Prepared::W4A4(raw) => self.apply_w4a4(x, raw, chunk),
             Prepared::Mmq(raw) => self.apply_mmq(x, raw, chunk),
             Prepared::Deq(w) => self.apply(x, w, chunk),
-            Prepared::Int8(raw) => self.apply_int8(x, raw, chunk),
+            Prepared::Int8(raw) => self.apply_int8(x, raw, chunk, false),
+            Prepared::Int8Kn(raw) => self.apply_int8(x, raw, chunk, true),
             #[cfg(feature = "mlx")]
             Prepared::Mlx(w) => self.apply_mlx(x, w, chunk),
         }
@@ -1583,19 +1610,20 @@ impl QLinear {
     /// `swiglu(self(x))` for non-interleaved `(gate, up)` weights, fusing SiLU+mul into the int8 DP4A epilogue.
     pub fn run_swiglu_split(&self, x: &Tensor, p: &Prepared, chunk: usize) -> Result<Tensor> {
         if !self.interleaved && self.loras.is_empty() && (self.out_features / 2) % 4 == 0 {
-            if let Prepared::Int8(raw) = p {
+            let kn_opt = match p { Prepared::Int8(raw) => Some((raw, false)), Prepared::Int8Kn(raw) => Some((raw, true)), _ => None };
+            if let Some((raw, w_kn)) = kn_opt {
                 let k = x.dim(D::Minus1)?;
                 let rows = x.elem_count() / k;
                 let x2 = x.reshape((rows, k))?;
                 let dev = x.device();
-                let fuse = matches!(self.fmt, QFormat::Int8 { convrot: Some(g) } | QFormat::AsymW4A8 { convrot: Some(g), .. } | QFormat::AmpereW4A8Preswizzled { convrot: Some(g), .. } if kernels::can_fuse_rotation_dev(dev, k, g));
+                let fuse = matches!(self.fmt, QFormat::Int8 { convrot: Some(g) } | QFormat::AsymW4A8 { convrot: Some(g), .. } | QFormat::AmpereW4A4Preswizzled { convrot: Some(g), .. } | QFormat::AmpereW4A8Preswizzled { convrot: Some(g), .. } if kernels::can_fuse_rotation_dev(dev, k, g));
                 let xr = match self.fmt {
-                    QFormat::Int8 { convrot: Some(g) } | QFormat::AsymW4A8 { convrot: Some(g), .. } | QFormat::AmpereW4A8Preswizzled { convrot: Some(g), .. } if !fuse => rotate_activation(&x2, g)?,
+                    QFormat::Int8 { convrot: Some(g) } | QFormat::AsymW4A8 { convrot: Some(g), .. } | QFormat::AmpereW4A4Preswizzled { convrot: Some(g), .. } | QFormat::AmpereW4A8Preswizzled { convrot: Some(g), .. } if !fuse => rotate_activation(&x2, g)?,
                     _ => x2,
                 };
                 let scale = match &raw.bs { Some(s) => s.clone(), None => self.scale.as_ref().unwrap().get(dev)? };
                 let _ = chunk;
-                let y = kernels::int8_linear_ex(&xr, &raw.w, &scale, self.bias.as_ref(), x.dtype(), true, fuse)?;
+                let y = kernels::int8_linear_ex_opt(&xr, &raw.w, &scale, self.bias.as_ref(), x.dtype(), true, fuse, w_kn)?;
                 let mut od = x.dims().to_vec();
                 *od.last_mut().unwrap() = self.out_features / 2;
                 return Ok(y.reshape(od)?);
@@ -1764,8 +1792,8 @@ impl QLinear {
         Ok(y.reshape(od)?)
     }
 
-    fn apply_int8(&self, x: &Tensor, raw: &Raw, chunk: usize) -> Result<Tensor> {
-        if self.loras.is_empty() {
+    fn apply_int8(&self, x: &Tensor, raw: &Raw, chunk: usize, w_transposed: bool) -> Result<Tensor> {
+        if !w_transposed && self.loras.is_empty() {
             if let Some(y) = self.try_gemm_s8(x, raw, false)? {
                 return Ok(y);
             }
@@ -1789,7 +1817,7 @@ impl QLinear {
                 _ => Ok(xc.clone()),
             })?;
             AUDIT_DP4A_CALLS.fetch_add(1, Ordering::Relaxed);
-            let mut y = crate::dit::prof::time("  int8 gemm", dev, || kernels::int8_linear_ex(&xr, &raw.w, &scale, self.bias.as_ref(), x.dtype(), false, fuse))?;
+            let mut y = crate::dit::prof::time("  int8 gemm", dev, || kernels::int8_linear_ex_opt(&xr, &raw.w, &scale, self.bias.as_ref(), x.dtype(), false, fuse, w_transposed))?;
             for l in &self.loras {
                 let d = xc.matmul(&l.a.to_dtype(x.dtype())?.t()?)?.matmul(&l.b.to_dtype(x.dtype())?.t()?)?;
                 y = (y + (d * l.scale)?)?;

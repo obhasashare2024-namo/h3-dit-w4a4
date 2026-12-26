@@ -221,6 +221,8 @@ pub fn int8_linear(
 ) -> Result<Tensor> {
     int8_linear_ex(x, w, scale, bias, out, false, false)
 }
+pub fn int8_linear_ex_opt(_x: &Tensor, _w: &Tensor, _s: &Tensor, _b: Option<&Tensor>, _out: DType, _sw: bool, _rot: bool, _kn: bool) -> Result<Tensor> { candle_core::bail!("requires cuda") }
+pub fn int8_linear_prequant_opt(_pq: &crate::kernels::PrequantI8, _w: &Tensor, _s: &Tensor, _b: Option<&Tensor>, _out: DType, _kn: bool) -> Result<Tensor> { candle_core::bail!("requires cuda") }
 pub fn int8_linear_ex(
     x: &Tensor,
     w: &Tensor,

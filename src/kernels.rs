@@ -183,6 +183,59 @@ extern "C" __global__ void unswizzle_ampere_w4a4_to_i8(
     }
 }
 
+
+extern "C" __global__ void unswizzle_ampere_w4a4_to_i8_kn(
+    const int* __restrict__ b_preswizzled,
+    const u16* __restrict__ s_grp,
+    u8* __restrict__ out_kn,
+    float* __restrict__ out_row_scale,
+    int N,
+    int K
+) {
+    __shared__ float sm_inv_row[32];
+    int tx = threadIdx.x; // 0..31 (along N, coalesced stores!)
+    int ty = threadIdx.y; // 0..7  (along u = K/8)
+    int n_base = blockIdx.x * 32;
+    int n = n_base + tx;
+    int G = K >> 8;
+    if (n >= N) return;
+    if (ty == 0) {
+        float local_max = 0.0f;
+        for (int g = 0; g < G; ++g) {
+            float sg = fabsf(h2f(s_grp[(size_t)n * G + g]));
+            if (sg * 7.0f > local_max) local_max = sg * 7.0f;
+        }
+        float row_scale = fmaxf(local_max / 127.0f, 1e-12f);
+        out_row_scale[n] = row_scale;
+        sm_inv_row[tx] = 1.0f / row_scale;
+    }
+    __syncthreads();
+    float inv_row = sm_inv_row[tx];
+    int U = K >> 3;
+    int k64 = K >> 6;
+    int d0 = n >> 3;
+    int d1 = n & 7;
+    for (int u = ty; u < U; u += 8) {
+        int d2 = u >> 3;
+        int d3 = (u >> 2) & 1;
+        int d4 = u & 3;
+        int lane = (d1 << 2) | d4;
+        size_t src_idx = ((((size_t)d0 * k64 + d2) << 5) + lane) * 2 + d3;
+        int packed = b_preswizzled[src_idx];
+        int g = u >> 5;
+        float sg = h2f(s_grp[(size_t)n * G + g]) * inv_row;
+        size_t k_base = (size_t)u * 8;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int nib = (packed << (28 - i * 4)) >> 28;
+            int q = __float2int_rn((float)nib * sg);
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            out_kn[(k_base + i) * (size_t)N + n] = (u8)((signed char)q);
+        }
+    }
+}
+
 extern "C" __global__ void dequant_sym_w4a4(const u8* q, const u16* scale, void* out,
                                             unsigned long long N, unsigned long long K, int okind) {
     unsigned long long n = N * K;
@@ -4738,31 +4791,108 @@ pub fn unswizzle_ampere_w4a4_to_i8_into(
     n: usize,
     k: usize,
 ) -> Result<(Tensor, Tensor)> {
+    unswizzle_ampere_w4a4_to_i8_slot(0, b_preswizzled, s_grp, n, k)
+}
+
+pub fn w4a4_opnn_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("H3_W4A4_OPNN").map(|v| v != "0" && !v.eq_ignore_ascii_case("false")).unwrap_or(true))
+}
+
+pub fn unswizzle_ampere_w4a4_to_i8_slot_kn(
+    slot: usize,
+    b_preswizzled: &Tensor,
+    s_grp: &Tensor,
+    n: usize,
+    k: usize,
+) -> Result<(Tensor, Tensor)> {
+    use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+    use std::sync::{Mutex, OnceLock};
+    if n % 32 != 0 || k % 256 != 0 {
+        candle_core::bail!("unswizzle_ampere_w4a4_to_i8_slot_kn requires N%32==0 and K%256==0, got N={n}, K={k}");
+    }
+    let slot = slot.min(1);
+    static SCRATCH: OnceLock<Mutex<[Option<UnswizzleScratch>; 2]>> = OnceLock::new();
+    let lock = SCRATCH.get_or_init(|| Mutex::new([None, None]));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let need_nk = n * k;
+    let realloc = match guard[slot].as_ref() {
+        Some(sc) => sc.cap_nk < need_nk || sc.cap_n < n || !sc.i8_buf.device().same_device(b_preswizzled.device()),
+        None => true,
+    };
+    if realloc {
+        guard[slot] = Some(UnswizzleScratch {
+            i8_buf: Tensor::zeros((need_nk,), DType::U8, b_preswizzled.device())?,
+            sc_buf: Tensor::zeros((n,), DType::F32, b_preswizzled.device())?,
+            cap_nk: need_nk,
+            cap_n: n,
+        });
+    }
+    let sc = guard[slot].as_ref().unwrap();
+    let t_kn = sc.i8_buf.narrow(0, 0, need_nk)?.reshape((k, n))?;
+    let t_sc = sc.sc_buf.narrow(0, 0, n)?.reshape((n, 1))?;
+    let bp = b_preswizzled.contiguous()?;
+    let sg = s_grp.to_dtype(DType::F16)?.contiguous()?;
+    let dev = match bp.device() {
+        candle_core::Device::Cuda(c) => c.clone(),
+        _ => candle_core::bail!("unswizzle_ampere_w4a4_to_i8_slot_kn: CUDA only"),
+    };
+    let func = dev.get_or_load_custom_func("unswizzle_ampere_w4a4_to_i8_kn", MODULE, ptx_for(&dev)?)?;
+    {
+        let (bs, bl) = bp.storage_and_layout();
+        let bptr = match &*bs { Storage::Cuda(c) => dev_ptr(c, bl)?, _ => unreachable!() };
+        let (ss, sl) = sg.storage_and_layout();
+        let sptr = match &*ss { Storage::Cuda(c) => dev_ptr(c, sl)?, _ => unreachable!() };
+        let (os, ol) = t_kn.storage_and_layout();
+        let optr = match &*os { Storage::Cuda(c) => dev_ptr(c, ol)?, _ => unreachable!() };
+        let (scs, scl) = t_sc.storage_and_layout();
+        let scptr = match &*scs { Storage::Cuda(c) => dev_ptr(c, scl)?, _ => unreachable!() };
+        let n_i32 = n as i32;
+        let k_i32 = k as i32;
+        let cfg = LaunchConfig { grid_dim: ((n / 32) as u32, 1, 1), block_dim: (32, 8, 1), shared_mem_bytes: 0 };
+        unsafe {
+            let stream = dev.cuda_stream();
+            let mut b = stream.launch_builder(&func);
+            b.arg(&bptr).arg(&sptr).arg(&optr).arg(&scptr).arg(&n_i32).arg(&k_i32);
+            b.launch(cfg).map_err(|e| candle_core::Error::Msg(format!("unswizzle_ampere_w4a4_to_i8_slot_kn: {e:?}")))?;
+        }
+    }
+    Ok((t_kn, t_sc))
+}
+
+pub fn unswizzle_ampere_w4a4_to_i8_slot(
+    slot: usize,
+    b_preswizzled: &Tensor,
+    s_grp: &Tensor,
+    n: usize,
+    k: usize,
+) -> Result<(Tensor, Tensor)> {
     use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
     use std::sync::{Mutex, OnceLock};
     if n % 8 != 0 || k % 256 != 0 {
         candle_core::bail!("unswizzle_ampere_w4a4_to_i8_into requires N%8==0 and K%256==0, got N={n}, K={k}");
     }
-    static SCRATCH: OnceLock<Mutex<Option<UnswizzleScratch>>> = OnceLock::new();
-    let lock = SCRATCH.get_or_init(|| Mutex::new(None));
+    let slot = slot.min(1);
+    static SCRATCH: OnceLock<Mutex<[Option<UnswizzleScratch>; 2]>> = OnceLock::new();
+    let lock = SCRATCH.get_or_init(|| Mutex::new([None, None]));
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let need_nk = n * k;
     let need_n = n;
-    let realloc = match guard.as_ref() {
+    let realloc = match guard[slot].as_ref() {
         Some(sc) => sc.cap_nk < need_nk || sc.cap_n < need_n || !sc.i8_buf.device().same_device(b_preswizzled.device()),
         None => true,
     };
     if realloc {
         let cap_nk = need_nk; // grow-on-demand to avoid wasting 90+ MiB VRAM on smaller models (e.g. LTX-2.5 1080p)
         let cap_n = need_n;
-        *guard = Some(UnswizzleScratch {
+        guard[slot] = Some(UnswizzleScratch {
             i8_buf: Tensor::zeros((cap_nk,), DType::U8, b_preswizzled.device())?,
             sc_buf: Tensor::zeros((cap_n,), DType::F32, b_preswizzled.device())?,
             cap_nk,
             cap_n,
         });
     }
-    let sc = guard.as_ref().unwrap();
+    let sc = guard[slot].as_ref().unwrap();
     let t_i8 = sc.i8_buf.narrow(0, 0, need_nk)?.reshape((n, k))?;
     let t_sc = sc.sc_buf.narrow(0, 0, need_n)?.reshape((n, 1))?;
 
@@ -5170,6 +5300,8 @@ struct Int8Linear {
     swiglu: bool,
     /// fused ConvRot rotation of the activations (group 256)
     rotate: bool,
+    /// true when weight is stored transposed as [K, N] (uses CUBLAS_OP_N, CUBLAS_OP_N)
+    w_transposed: bool,
 }
 
 impl CustomOp2 for Int8Linear {
@@ -5184,9 +5316,14 @@ impl CustomOp2 for Int8Linear {
         need_contig(xl, "int8_linear x")?;
         need_contig(wl, "int8_linear w")?;
         let (m, k) = xl.shape().dims2()?;
-        let (n, k2) = wl.shape().dims2()?;
+        let (n, k2) = if self.w_transposed {
+            let (kk, nn) = wl.shape().dims2()?;
+            (nn, kk)
+        } else {
+            wl.shape().dims2()?
+        };
         if k != k2 || k % 4 != 0 {
-            candle_core::bail!("int8_linear: bad shapes {m}x{k} @ {n}x{k2}");
+            candle_core::bail!("int8_linear: bad shapes {m}x{k} @ {n}x{k2} (kn={})", self.w_transposed);
         }
         let dev = x.device().clone();
         let stream = dev.cuda_stream();
@@ -5216,9 +5353,14 @@ impl CustomOp2 for Int8Linear {
                 use candle_core::cuda_backend::cudarc::cublas::{result as cb_res, sys as cb_sys};
                 let (alpha, beta) = (1i32, 0i32);
                 unsafe {
+                    let (op_a, lda) = if self.w_transposed {
+                        (cb_sys::cublasOperation_t::CUBLAS_OP_N, n as i32)
+                    } else {
+                        (cb_sys::cublasOperation_t::CUBLAS_OP_T, k as i32)
+                    };
                     cb_res::gemm_ex(
                         handle,
-                        cb_sys::cublasOperation_t::CUBLAS_OP_T,
+                        op_a,
                         cb_sys::cublasOperation_t::CUBLAS_OP_N,
                         n as i32,
                         m as i32,
@@ -5226,7 +5368,7 @@ impl CustomOp2 for Int8Linear {
                         &alpha as *const i32 as *const std::ffi::c_void,
                         wp as *const std::ffi::c_void,
                         cb_sys::cudaDataType::CUDA_R_8I,
-                        k as i32,
+                        lda,
                         qp as *const std::ffi::c_void,
                         cb_sys::cudaDataType::CUDA_R_8I,
                         k as i32,
@@ -5374,9 +5516,14 @@ pub fn can_fuse_rotation_dev(dev: &candle_core::Device, k: usize, group: usize) 
 /// [`int8_linear`], optionally rotating activations (ConvRot, group 256) inside the quantizer and
 /// following with a fused `silu(first half) * second half`.
 pub fn int8_linear_ex(x: &Tensor, w: &Tensor, scale: &Tensor, bias: Option<&Tensor>, out: DType, swiglu: bool, rotate: bool) -> Result<Tensor> {
+    int8_linear_ex_opt(x, w, scale, bias, out, swiglu, rotate, false)
+}
+
+pub fn int8_linear_ex_opt(x: &Tensor, w: &Tensor, scale: &Tensor, bias: Option<&Tensor>, out: DType, swiglu: bool, rotate: bool, w_transposed: bool) -> Result<Tensor> {
     let op = Int8Linear {
         rotate,
         swiglu,
+        w_transposed,
         ws: scale.to_dtype(DType::F32)?.flatten_all()?.contiguous()?,
         bias: bias.map(|b| b.to_dtype(DType::F32).and_then(|b| b.contiguous())).transpose()?,
         out,
@@ -5426,6 +5573,7 @@ struct Int8LinearPrequant<'a> {
     ws: Tensor,
     bias: Option<Tensor>,
     out: DType,
+    w_transposed: bool,
 }
 
 impl<'a> CustomOp1 for Int8LinearPrequant<'a> {
@@ -5436,10 +5584,15 @@ impl<'a> CustomOp1 for Int8LinearPrequant<'a> {
     fn cuda_fwd(&self, w: &CudaStorage, wl: &Layout) -> Result<(CudaStorage, Shape)> {
         use candle_core::cuda_backend::cudarc::driver::DevicePtr;
         need_contig(wl, "int8_linear_prequant w")?;
-        let (n, k2) = wl.shape().dims2()?;
+        let (n, k2) = if self.w_transposed {
+            let (kk, nn) = wl.shape().dims2()?;
+            (nn, kk)
+        } else {
+            wl.shape().dims2()?
+        };
         let (m, k) = (self.pq.m, self.pq.k);
         if k != k2 || k % 4 != 0 || n % 4 != 0 {
-            candle_core::bail!("int8_linear_prequant: bad shapes {m}x{k} @ {n}x{k2}");
+            candle_core::bail!("int8_linear_prequant: bad shapes {m}x{k} @ {n}x{k2} (kn={})", self.w_transposed);
         }
         let dev = &self.pq.dev;
         let stream = dev.cuda_stream();
@@ -5452,13 +5605,18 @@ impl<'a> CustomOp1 for Int8LinearPrequant<'a> {
             use candle_core::cuda_backend::cudarc::cublas::{result as cb_res, sys as cb_sys};
             let (alpha, beta) = (1i32, 0i32);
             unsafe {
+                let (op_a, lda) = if self.w_transposed {
+                    (cb_sys::cublasOperation_t::CUBLAS_OP_N, n as i32)
+                } else {
+                    (cb_sys::cublasOperation_t::CUBLAS_OP_T, k as i32)
+                };
                 cb_res::gemm_ex(
                     handle,
-                    cb_sys::cublasOperation_t::CUBLAS_OP_T,
+                    op_a,
                     cb_sys::cublasOperation_t::CUBLAS_OP_N,
                     n as i32, m as i32, k as i32,
                     &alpha as *const i32 as *const std::ffi::c_void,
-                    wp as *const std::ffi::c_void, cb_sys::cudaDataType::CUDA_R_8I, k as i32,
+                    wp as *const std::ffi::c_void, cb_sys::cudaDataType::CUDA_R_8I, lda,
                     qp as *const std::ffi::c_void, cb_sys::cudaDataType::CUDA_R_8I, k as i32,
                     &beta as *const i32 as *const std::ffi::c_void,
                     ap as *mut std::ffi::c_void, cb_sys::cudaDataType::CUDA_R_32I, n as i32,
@@ -5606,8 +5764,13 @@ pub fn from_scaled_f16(sf: &ScaledF16) -> Result<Tensor> {
 
 /// Execute INT8 linear projection reusing pre-quantized activation `pq` (cc < 75 only).
 pub fn int8_linear_prequant(pq: &PrequantI8, w: &Tensor, scale: &Tensor, bias: Option<&Tensor>, out: DType) -> Result<Tensor> {
+    int8_linear_prequant_opt(pq, w, scale, bias, out, false)
+}
+
+pub fn int8_linear_prequant_opt(pq: &PrequantI8, w: &Tensor, scale: &Tensor, bias: Option<&Tensor>, out: DType, w_transposed: bool) -> Result<Tensor> {
     let op = Int8LinearPrequant {
         pq,
+        w_transposed,
         ws: scale.to_dtype(DType::F32)?.flatten_all()?.contiguous()?,
         bias: bias.map(|b| b.to_dtype(DType::F32).and_then(|b| b.contiguous())).transpose()?,
         out,
@@ -8573,6 +8736,37 @@ mod quant_telemetry_tests {
             assert_eq!(nans, 0);
             assert!(cos >= 0.999, "d64 cos below 0.999: {cos}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_unswizzle_w4a4_kn_matches_nk() -> Result<()> {
+        let dev = candle_core::Device::new_cuda(0)?;
+        if !dp4a_attn_supported(&dev) { return Ok(()); }
+        let (m, k, n) = (64usize, 512usize, 128usize);
+        // Fill non-zero deterministic pattern via CPU
+        let pat: Vec<u32> = (0..(n / 8) * (k / 64) * 32 * 2).map(|i| ((i.wrapping_mul(2654435761)) & 0x77777777) as u32).collect();
+        let b_pre = Tensor::from_vec(pat, (n / 8, k / 64, 32, 2), &dev)?;
+        let sc_v: Vec<half::f16> = (0..n * (k / 256)).map(|i| half::f16::from_f32(0.01f32 + ((i % 13) as f32) * 0.003)).collect();
+        let s_grp = Tensor::from_vec(sc_v, (n, k / 256), &dev)?;
+        let x = Tensor::randn(0f32, 0.5f32, (m, k), &dev)?;
+        let (w_nk, sc_nk) = unswizzle_ampere_w4a4_to_i8_slot(0, &b_pre, &s_grp, n, k)?;
+        let (w_kn, sc_kn) = unswizzle_ampere_w4a4_to_i8_slot_kn(1, &b_pre, &s_grp, n, k)?;
+        let y_tn = int8_linear_ex_opt(&x, &w_nk, &sc_nk, None, DType::F32, false, false, false)?;
+        let y_nn = int8_linear_ex_opt(&x, &w_kn, &sc_kn, None, DType::F32, false, false, true)?;
+        let v1 = y_tn.flatten_all()?.to_vec1::<f32>()?;
+        let v2 = y_nn.flatten_all()?.to_vec1::<f32>()?;
+        let max_abs = v1.iter().zip(&v2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        println!("[W4A4_KN_PARITY] max_abs={max_abs:.6e}");
+        assert!(max_abs == 0.0, "TN vs NN must be bit-exact, got max_abs={max_abs}");
+        // Also test swiglu epilogue parity
+        let y_sw_tn = int8_linear_ex_opt(&x, &w_nk, &sc_nk, None, DType::F32, true, false, false)?;
+        let y_sw_nn = int8_linear_ex_opt(&x, &w_kn, &sc_kn, None, DType::F32, true, false, true)?;
+        let s1 = y_sw_tn.flatten_all()?.to_vec1::<f32>()?;
+        let s2 = y_sw_nn.flatten_all()?.to_vec1::<f32>()?;
+        let sw_max = s1.iter().zip(&s2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        println!("[W4A4_KN_SWIGLU_PARITY] max_abs={sw_max:.6e}");
+        assert!(sw_max == 0.0, "TN vs NN swiglu must be bit-exact, got {sw_max}");
         Ok(())
     }
 }

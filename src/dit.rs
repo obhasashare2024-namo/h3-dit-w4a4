@@ -1918,36 +1918,43 @@ impl Dit {
                 prof::time("out linear in-place", dev, || -> Result<()> {
                     match (&b.out, &raws) {
                         (LinProj::Single(out), Some([_, r_out, ..])) => {
+                            let w_out = prof::time("dequant", dev, || out.prepare(r_out.clone(), dev, self.dtype))?;
+                            let out_chunk = if att.device().is_cuda() && crate::config::vram_info().unwrap_or((0,0)).0 > 1_800_000_000 { chunk.max(8192) } else { chunk };
                             let mut st = 0;
                             while st < s {
-                                let n = chunk.min(s - st);
-                                println!("[out linear in-place] st={}, n={}, free VRAM={:.2} GB", st, n, crate::config::vram_info().unwrap_or((0,0)).0 as f64 / 1e9);
-                                println!("[out linear in-place] step 1: narrow");
+                                let n = out_chunk.min(s - st);
                                 let chunk_x = x.narrow(0, st, n)?;
                                 let chunk_idx = cx.idx.narrow(0, st, n)?;
-                                let chunk_att_raw = att.narrow(0, st, n)?.contiguous()?;
-                                let chunk_att = cpu_chunk_to_device(&chunk_att_raw, dev)?;
-                                println!("[out linear in-place] step 3: forward_raw");
-                                let yc = out.forward_raw(&chunk_att, r_out, chunk)?;
-                                drop(chunk_att);
-                                println!("[out linear in-place] step 4: gate_add_inplace");
+                                let yc = if att.device().is_cuda() {
+                                    let chunk_att = att.narrow(0, st, n)?;
+                                    out.run(&chunk_att, &w_out, out_chunk)?
+                                } else {
+                                    let chunk_att_raw = att.narrow(0, st, n)?.contiguous()?;
+                                    let chunk_att = cpu_chunk_to_device(&chunk_att_raw, dev)?;
+                                    out.run(&chunk_att, &w_out, out_chunk)?
+                                };
                                 kernels::gate_add_inplace(&chunk_x, &yc, &gate_msa, &chunk_idx)?;
                                 drop(yc);
-                                println!("[out linear in-place] step 5: done chunk");
                                 st += n;
                             }
                         }
                         (LinProj::Single(out), None) => {
                             let r_out = out.fetch(dev)?;
+                            let w_out = prof::time("dequant", dev, || out.prepare(r_out.clone(), dev, self.dtype))?;
+                            let out_chunk = if att.device().is_cuda() && crate::config::vram_info().unwrap_or((0,0)).0 > 1_800_000_000 { chunk.max(8192) } else { chunk };
                             let mut st = 0;
                             while st < s {
-                                let n = chunk.min(s - st);
+                                let n = out_chunk.min(s - st);
                                 let chunk_x = x.narrow(0, st, n)?;
                                 let chunk_idx = cx.idx.narrow(0, st, n)?;
-                                let chunk_att_raw = att.narrow(0, st, n)?.contiguous()?;
-                                let chunk_att = cpu_chunk_to_device(&chunk_att_raw, dev)?;
-                                let yc = out.forward_raw(&chunk_att, &r_out, chunk)?;
-                                drop(chunk_att);
+                                let yc = if att.device().is_cuda() {
+                                    let chunk_att = att.narrow(0, st, n)?;
+                                    out.run(&chunk_att, &w_out, out_chunk)?
+                                } else {
+                                    let chunk_att_raw = att.narrow(0, st, n)?.contiguous()?;
+                                    let chunk_att = cpu_chunk_to_device(&chunk_att_raw, dev)?;
+                                    out.run(&chunk_att, &w_out, out_chunk)?
+                                };
                                 kernels::gate_add_inplace(&chunk_x, &yc, &gate_msa, &chunk_idx)?;
                                 drop(yc);
                                 st += n;
@@ -2005,31 +2012,24 @@ impl Dit {
                 r[1] = crate::weights::Raw { w: Tensor::zeros((1,), self.dtype, dev)?, bs: None };
             }
             prof::time("mlp_inplace", dev, || -> Result<()> {
+                let fuse_sv3_sw = std::env::var("H3_MLP_FUSED_SWIGLU").map(|v| v != "0").unwrap_or(true);
                 let mc = if s > 80000 { 1024 } else { self.mem.mlp_chunk.max(4096) };
                 match (&b.fc1, &b.fc2, &raws) {
                     (LinProj::Single(fc1), LinProj::Single(fc2), Some([_, _, r_fc1, r_fc2])) => {
-                        let w4_sm61 = !crate::attn8::available_arch(dev) && matches!(fc1.fmt, crate::weights::QFormat::AmpereW4A4Preswizzled { .. });
-                        let w1_cached = if !w4_sm61 { Some(prof::time("dequant", dev, || fc1.prepare(r_fc1.clone(), dev, self.dtype))?) } else { None };
-                        let w2_cached = if !w4_sm61 { Some(prof::time("dequant", dev, || fc2.prepare(r_fc2.clone(), dev, self.dtype))?) } else { None };
+                        let w1_cached = Some(prof::time("dequant", dev, || fc1.prepare_slot(0, r_fc1.clone(), dev, self.dtype))?);
+                        let w2_cached = Some(prof::time("dequant", dev, || fc2.prepare_slot(1, r_fc2.clone(), dev, self.dtype))?);
                         let mut st = 0;
                         while st < s {
                             let n = mc.min(s - st);
                             let chunk_x = x.narrow(0, st, n)?;
                             let chunk_idx = cx.idx.narrow(0, st, n)?;
                             let chunk_n2 = kernels::rms_modulate(&chunk_x, &b.norm2, self.cfg.eps, &scale_mlp, &shift_mlp, &chunk_idx)?;
-                            let hc = if let Some(ref w1) = w1_cached {
-                                fc1.run_swiglu(&chunk_n2, w1, usize::MAX)?
-                            } else {
-                                let w1 = prof::time("dequant", dev, || fc1.prepare(r_fc1.clone(), dev, self.dtype))?;
-                                fc1.run_swiglu(&chunk_n2, &w1, usize::MAX)?
+                            let hc = {
+                                let w1 = w1_cached.as_ref().unwrap();
+                                if fuse_sv3_sw { fc1.run_swiglu_split(&chunk_n2, w1, usize::MAX)? } else { fc1.run_swiglu(&chunk_n2, w1, usize::MAX)? }
                             };
                             drop(chunk_n2);
-                            let out_chunk = if let Some(ref w2) = w2_cached {
-                                fc2.run(&hc, w2, usize::MAX)?
-                            } else {
-                                let w2 = prof::time("dequant", dev, || fc2.prepare(r_fc2.clone(), dev, self.dtype))?;
-                                fc2.run(&hc, &w2, usize::MAX)?
-                            };
+                            let out_chunk = fc2.run(&hc, w2_cached.as_ref().unwrap(), usize::MAX)?;
                             drop(hc);
                             kernels::gate_add_inplace(&chunk_x, &out_chunk, &gate_mlp, &chunk_idx)?;
                             drop(out_chunk);
@@ -2039,28 +2039,20 @@ impl Dit {
                     (LinProj::Single(fc1), LinProj::Single(fc2), None) => {
                         let r_fc1 = fc1.fetch(dev)?;
                         let r_fc2 = fc2.fetch(dev)?;
-                        let w4_sm61 = !crate::attn8::available_arch(dev) && matches!(fc1.fmt, crate::weights::QFormat::AmpereW4A4Preswizzled { .. });
-                        let w1_cached = if !w4_sm61 { Some(prof::time("dequant", dev, || fc1.prepare(r_fc1.clone(), dev, self.dtype))?) } else { None };
-                        let w2_cached = if !w4_sm61 { Some(prof::time("dequant", dev, || fc2.prepare(r_fc2.clone(), dev, self.dtype))?) } else { None };
+                        let w1_cached = Some(prof::time("dequant", dev, || fc1.prepare_slot(0, r_fc1.clone(), dev, self.dtype))?);
+                        let w2_cached = Some(prof::time("dequant", dev, || fc2.prepare_slot(1, r_fc2.clone(), dev, self.dtype))?);
                         let mut st = 0;
                         while st < s {
                             let n = mc.min(s - st);
                             let chunk_x = x.narrow(0, st, n)?;
                             let chunk_idx = cx.idx.narrow(0, st, n)?;
                             let chunk_n2 = kernels::rms_modulate(&chunk_x, &b.norm2, self.cfg.eps, &scale_mlp, &shift_mlp, &chunk_idx)?;
-                            let hc = if let Some(ref w1) = w1_cached {
-                                fc1.run_swiglu(&chunk_n2, w1, usize::MAX)?
-                            } else {
-                                let w1 = prof::time("dequant", dev, || fc1.prepare(r_fc1.clone(), dev, self.dtype))?;
-                                fc1.run_swiglu(&chunk_n2, &w1, usize::MAX)?
+                            let hc = {
+                                let w1 = w1_cached.as_ref().unwrap();
+                                if fuse_sv3_sw { fc1.run_swiglu_split(&chunk_n2, w1, usize::MAX)? } else { fc1.run_swiglu(&chunk_n2, w1, usize::MAX)? }
                             };
                             drop(chunk_n2);
-                            let out_chunk = if let Some(ref w2) = w2_cached {
-                                fc2.run(&hc, w2, usize::MAX)?
-                            } else {
-                                let w2 = prof::time("dequant", dev, || fc2.prepare(r_fc2.clone(), dev, self.dtype))?;
-                                fc2.run(&hc, &w2, usize::MAX)?
-                            };
+                            let out_chunk = fc2.run(&hc, w2_cached.as_ref().unwrap(), usize::MAX)?;
                             drop(hc);
                             kernels::gate_add_inplace(&chunk_x, &out_chunk, &gate_mlp, &chunk_idx)?;
                             drop(out_chunk);
@@ -2098,26 +2090,19 @@ impl Dit {
         let mo = prof::time("mlp", dev, || -> Result<Tensor> {
             match (&b.fc1, &b.fc2, &raws) {
                 (LinProj::Single(fc1), LinProj::Single(fc2), Some([_, _, r_fc1, r_fc2])) => {
-                    let w4_sm61 = !crate::attn8::available_arch(dev) && matches!(fc1.fmt, crate::weights::QFormat::AmpereW4A4Preswizzled { .. });
-                    let w1_cached = if !w4_sm61 { Some(prof::time("dequant", dev, || fc1.prepare(r_fc1.clone(), dev, self.dtype))?) } else { None };
-                    let w2_cached = if !w4_sm61 { Some(prof::time("dequant", dev, || fc2.prepare(r_fc2.clone(), dev, self.dtype))?) } else { None };
+                    let fuse_sv3_sw = std::env::var("H3_MLP_FUSED_SWIGLU").map(|v| v != "0").unwrap_or(true);
+                    let w1_cached = Some(prof::time("dequant", dev, || fc1.prepare_slot(0, r_fc1.clone(), dev, self.dtype))?);
+                    let w2_cached = Some(prof::time("dequant", dev, || fc2.prepare_slot(1, r_fc2.clone(), dev, self.dtype))?);
                     let mut outs = vec![];
-                    let mc = self.mem.mlp_chunk.max(1);
+                    let mc = if crate::config::vram_info().unwrap_or((0,0)).0 > 2_800_000_000 { self.mem.mlp_chunk.max(4096) } else { self.mem.mlp_chunk.max(1) };
                     let mut st = 0;
                     while st < s {
                         let n = mc.min(s - st);
-                        let hc = if let Some(ref w1) = w1_cached {
-                            fc1.run_swiglu(&n2.narrow(0, st, n)?, w1, usize::MAX)?
-                        } else {
-                            let w1 = prof::time("dequant", dev, || fc1.prepare(r_fc1.clone(), dev, self.dtype))?;
-                            fc1.run_swiglu(&n2.narrow(0, st, n)?, &w1, usize::MAX)?
+                        let hc = {
+                            let w1 = w1_cached.as_ref().unwrap();
+                            if fuse_sv3_sw { fc1.run_swiglu_split(&n2.narrow(0, st, n)?, w1, usize::MAX)? } else { fc1.run_swiglu(&n2.narrow(0, st, n)?, w1, usize::MAX)? }
                         };
-                        let out_chunk = if let Some(ref w2) = w2_cached {
-                            fc2.run(&hc, w2, usize::MAX)?
-                        } else {
-                            let w2 = prof::time("dequant", dev, || fc2.prepare(r_fc2.clone(), dev, self.dtype))?;
-                            fc2.run(&hc, &w2, usize::MAX)?
-                        };
+                        let out_chunk = fc2.run(&hc, w2_cached.as_ref().unwrap(), usize::MAX)?;
                         drop(hc);
                         if s > 30000 {
                             outs.push(out_chunk.to_device(&Device::Cpu)?);
