@@ -1288,7 +1288,7 @@ impl Dit {
         } else { None };
         let proj = |base: usize, g: usize| -> Result<Tensor> {
             let r0 = base + g * w;
-            qkv.rows(r0, w, &self.dev)?.forward_raw_prequant(&n1, n1_pq.as_ref(), &r_qkv.rows(r0, w)?, chunk)
+            qkv.rows_meta(r0, w, &self.dev)?.forward_raw_prequant(&n1, n1_pq.as_ref(), &r_qkv.rows(r0, w)?, chunk)
         };
         let (free_vram_att, _) = crate::config::vram_info().unwrap_or((0, 0));
         let att_bytes_calc = s * inner * self.dtype.size_in_bytes();

@@ -1015,6 +1015,32 @@ impl QLinear {
 
     /// This layer restricted to output rows `[r0, r0 + n)`: the same linear for a head group of a fused
     /// projection, to run against [`Raw::rows`]. Needs no LoRA deltas and a plain (int8 / dense) weight.
+    /// Slice metadata (scale/block_scale/bias/out_features) without copying `self.weight` when caller supplies `raw`.
+    pub fn rows_meta(&self, r0: usize, n: usize, dev: &Device) -> Result<QLinear> {
+        if !self.loras.is_empty() || self.interleaved {
+            bail!("{}: cannot slice rows of this layer", self.name);
+        }
+        let mut l = self.clone();
+        l.out_features = n;
+        if let Some(sc) = &self.scale {
+            let t = sc.get(dev)?;
+            if t.elem_count() == self.out_features {
+                let rows = t.flatten_all()?.narrow(0, r0, n)?.contiguous()?;
+                l.scale = Some(Held::from_tensor(if t.rank() == 2 { rows.reshape((n, 1))? } else { rows }));
+            } else if t.dim(0)? == self.out_features {
+                let rows = t.narrow(0, r0, n)?.contiguous()?;
+                l.scale = Some(Held::from_tensor(rows));
+            }
+        }
+        if let Some(bs) = &self.block_scale {
+            let t = bs.get(dev)?;
+            let rows = t.narrow(0, r0, n)?.contiguous()?;
+            l.block_scale = Some(Held::from_tensor(rows));
+        }
+        l.bias = self.bias.as_ref().map(|b| b.narrow(0, r0, n).and_then(|t| t.contiguous())).transpose()?;
+        Ok(l)
+    }
+
     pub fn rows(&self, r0: usize, n: usize, dev: &Device) -> Result<QLinear> {
         if !self.loras.is_empty() || self.interleaved {
             bail!("{}: cannot slice rows of this layer", self.name);

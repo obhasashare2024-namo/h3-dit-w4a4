@@ -2562,23 +2562,24 @@ extern "C" __global__ void fa_k_mean_bshd(
     const float* __restrict__ K, float* __restrict__ k_mean,
     int B, int Sk, int Hkv, int D
 ) {
-    int total = B * Hkv * D;
-    __shared__ float ssum[256];
-    for (int col = blockIdx.x; col < total; col += gridDim.x) {
-        int bh = col / D, d = col - bh * D;
-        int b = bh / Hkv, h = bh - b * Hkv;
-        const float* base = K + ((size_t)b * Sk * Hkv + h) * D + d;
-        size_t stride = (size_t)Hkv * D;
-        float acc = 0.0f;
-        for (int s = threadIdx.x; s < Sk; s += blockDim.x) acc += base[(size_t)s * stride];
-        ssum[threadIdx.x] = acc;
-        __syncthreads();
-        for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
-            if (threadIdx.x < off) ssum[threadIdx.x] += ssum[threadIdx.x + off];
-            __syncthreads();
-        }
-        if (threadIdx.x == 0) k_mean[col] = (Sk > 0) ? (ssum[0] / (float)Sk) : 0.0f;
-        __syncthreads();
+    int bh = blockIdx.x;
+    if (bh >= B * Hkv) return;
+    int b = bh / Hkv, h = bh - b * Hkv;
+    int d = threadIdx.x;
+    int ty = threadIdx.y;
+    if (d >= D) return;
+    const float* base = K + ((size_t)b * Sk * Hkv + h) * D + d;
+    size_t stride = (size_t)Hkv * D;
+    float acc = 0.0f;
+    for (int s = ty; s < Sk; s += blockDim.y) acc += base[(size_t)s * stride];
+    __shared__ float sm[8][128];
+    sm[ty][d] = acc;
+    __syncthreads();
+    if (ty == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) tot += sm[r][d];
+        k_mean[bh * D + d] = (Sk > 0) ? (tot / (float)Sk) : 0.0f;
     }
 }
 
@@ -2824,30 +2825,56 @@ flash_attn_dp4a_d128(
         }
 
         float alphas[4];
-        const bool fast_unmasked = (!causal) && (window < 0) && (k_base + 63 < Sk);
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            int sm_row = warp * 8 + ty + r * 2;
-            int qr = q_base + sm_row;
-            float sc_r = q_sc[r];
-            float sv[4];
-            float rm = NEG_INF;
-            unsigned int vmask = 0u;
-            bool local_any = false;
-
-            if (fast_unmasked) {
-                bool qv_ok = (qr < Sq);
+        const bool fast_full = (!causal) && (window < 0) && (q_base + 63 < Sq) && (k_base + 63 < Sk);
+        if (fast_full) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                int sm_row = warp * 8 + ty + r * 2;
+                float sc_r = q_sc[r];
+                float sv[4];
+                float rm = NEG_INF;
                 #pragma unroll
                 for (int c = 0; c < 4; ++c) {
-                    float val = qv_ok ? ((float)s_acc[r][c] * sc_r * sm_kscale[tx + c * 16]) : NEG_INF;
+                    float val = (float)s_acc[r][c] * sc_r * sm_kscale[tx + c * 16];
                     sv[c] = val;
-                    if (qv_ok) {
-                        vmask |= (1u << c);
-                        local_any = true;
-                        if (val > rm) rm = val;
-                    }
+                    rm = fmaxf(rm, val);
                 }
-            } else {
+                rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 8));
+                rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 4));
+                rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 2));
+                rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 1));
+                float m_old = m_run[r];
+                float m_new = fmaxf(m_old, rm);
+                float alpha = (m_old == NEG_INF) ? 0.0f : fa_ex2_approx(m_old - m_new);
+                alphas[r] = alpha;
+                m_run[r] = m_new;
+                float p_max = fa_ex2_approx(rm - m_new);
+                float p_sc = fmaxf(p_max * (1.0f / 127.0f), 1e-30f);
+                float p_inv = (p_max > 0.0f) ? (127.0f / p_max) : 0.0f;
+                if (tx == 0) sm_pscale[sm_row] = p_sc;
+                float lp = 0.0f;
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    float pv = fa_ex2_approx(sv[c] - m_new);
+                    lp += pv;
+                    sm_P[sm_row * 80 + tx + c * 16] = (signed char)max(0, min(127, __float2int_rn(pv * p_inv)));
+                }
+                lp += __shfl_xor_sync(0xffffffff, lp, 8);
+                lp += __shfl_xor_sync(0xffffffff, lp, 4);
+                lp += __shfl_xor_sync(0xffffffff, lp, 2);
+                lp += __shfl_xor_sync(0xffffffff, lp, 1);
+                l_run[r] = l_run[r] * alpha + lp;
+            }
+        } else {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                int sm_row = warp * 8 + ty + r * 2;
+                int qr = q_base + sm_row;
+                float sc_r = q_sc[r];
+                float sv[4];
+                float rm = NEG_INF;
+                unsigned int vmask = 0u;
+                bool local_any = false;
                 long long qi = q_g_lo + (long long)qr;
                 #pragma unroll
                 for (int c = 0; c < 4; ++c) {
@@ -2864,43 +2891,40 @@ flash_attn_dp4a_d128(
                         if (val > rm) rm = val;
                     }
                 }
+                rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 8));
+                rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 4));
+                rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 2));
+                rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 1));
+                unsigned int any_i = local_any ? 1u : 0u;
+                any_i |= __shfl_xor_sync(0xffffffff, any_i, 8);
+                any_i |= __shfl_xor_sync(0xffffffff, any_i, 4);
+                any_i |= __shfl_xor_sync(0xffffffff, any_i, 2);
+                any_i |= __shfl_xor_sync(0xffffffff, any_i, 1);
+                bool had_tile = (any_i != 0u);
+                float m_old = m_run[r];
+                float m_new = had_tile ? ((m_old == NEG_INF || rm > m_old) ? rm : m_old) : m_old;
+                float alpha = (!had_tile || m_old == NEG_INF) ? (had_tile ? 0.0f : 1.0f) : fa_ex2_approx(m_old - m_new);
+                alphas[r] = alpha;
+                m_run[r] = m_new;
+                float p_max = had_tile ? fa_ex2_approx(rm - m_new) : 0.0f;
+                float p_sc = fmaxf(p_max * (1.0f / 127.0f), 1e-30f);
+                float p_inv = (p_max > 0.0f) ? (127.0f / p_max) : 0.0f;
+                if (tx == 0) sm_pscale[sm_row] = had_tile ? p_sc : 0.0f;
+                float lp = 0.0f;
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    int kc_local = tx + c * 16;
+                    float pv = (vmask & (1u << c)) ? fa_ex2_approx(sv[c] - m_new) : 0.0f;
+                    lp += pv;
+                    int q = max(0, min(127, __float2int_rn(pv * p_inv)));
+                    sm_P[sm_row * 80 + kc_local] = (signed char)q;
+                }
+                lp += __shfl_xor_sync(0xffffffff, lp, 8);
+                lp += __shfl_xor_sync(0xffffffff, lp, 4);
+                lp += __shfl_xor_sync(0xffffffff, lp, 2);
+                lp += __shfl_xor_sync(0xffffffff, lp, 1);
+                l_run[r] = l_run[r] * alpha + lp;
             }
-            rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 8));
-            rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 4));
-            rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 2));
-            rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 1));
-            unsigned int any_i = local_any ? 1u : 0u;
-            any_i |= __shfl_xor_sync(0xffffffff, any_i, 8);
-            any_i |= __shfl_xor_sync(0xffffffff, any_i, 4);
-            any_i |= __shfl_xor_sync(0xffffffff, any_i, 2);
-            any_i |= __shfl_xor_sync(0xffffffff, any_i, 1);
-            bool had_tile = (any_i != 0u);
-
-            float m_old = m_run[r];
-            float m_new = had_tile ? ((m_old == NEG_INF || rm > m_old) ? rm : m_old) : m_old;
-            float alpha = (!had_tile || m_old == NEG_INF) ? (had_tile ? 0.0f : 1.0f) : fa_ex2_approx(m_old - m_new);
-            alphas[r] = alpha;
-            m_run[r] = m_new;
-
-            float p_max = had_tile ? fa_ex2_approx(rm - m_new) : 0.0f;
-            float p_sc = fmaxf(p_max * (1.0f / 127.0f), 1e-30f);
-            float p_inv = (p_max > 0.0f) ? (127.0f / p_max) : 0.0f;
-            if (tx == 0) sm_pscale[sm_row] = had_tile ? p_sc : 0.0f;
-
-            float lp = 0.0f;
-            #pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                int kc_local = tx + c * 16;
-                float pv = (vmask & (1u << c)) ? fa_ex2_approx(sv[c] - m_new) : 0.0f;
-                lp += pv;
-                int q = max(0, min(127, __float2int_rn(pv * p_inv)));
-                sm_P[sm_row * 80 + kc_local] = (signed char)q;
-            }
-            lp += __shfl_xor_sync(0xffffffff, lp, 8);
-            lp += __shfl_xor_sync(0xffffffff, lp, 4);
-            lp += __shfl_xor_sync(0xffffffff, lp, 2);
-            lp += __shfl_xor_sync(0xffffffff, lp, 1);
-            l_run[r] = l_run[r] * alpha + lp;
         }
         __syncthreads();
 
@@ -7073,7 +7097,7 @@ pub fn flash_attn_dp4a_d128_lse(
             let (kmp, _) = k_mean.device_ptr_mut(&stream);
             let mut b1 = f_km.builder();
             b1.arg(&kp_in).arg(&kmp).arg(&bi).arg(&ski).arg(&hkvi).arg(&di);
-            unsafe { b1.launch(LaunchConfig { grid_dim: ((bh_kv * 128).min(65535) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+            unsafe { b1.launch(LaunchConfig { grid_dim: (bh_kv.max(1) as u32, 1, 1), block_dim: (128, 8, 1), shared_mem_bytes: 0 }) }.w()?;
         }
         {
             let f_qk = cdev.get_or_load_custom_func("fa_quant_qk_bshd", MODULE, ptx)?;
