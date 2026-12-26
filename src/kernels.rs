@@ -2707,7 +2707,8 @@ flash_attn_dp4a_d128(
     float* __restrict__ LSE,
     int B, int Hq, int Hkv, int Sq, int Sk, int Sq_pad, int Sk_pad, int num_bc,
     float scale_log2,
-    int causal, long long causal_shift, long long window, long long q_g_lo, long long k_g_lo
+    int causal, long long causal_shift, long long window, long long q_g_lo, long long k_g_lo,
+    float pv_skip_thresh_log2
 ) {
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -2777,23 +2778,34 @@ flash_attn_dp4a_d128(
     int bc_lo = (k_min_local <= 0) ? 0 : (int)(k_min_local / 64);
     int bc_hi = (k_max_local < 0) ? -1 : (int)(min(k_max_local, (long long)(Sk - 1)) / 64);
 
-    for (int bc = bc_lo; bc <= bc_hi; ++bc) {
+    int n_bc_iter = bc_hi - bc_lo + 1;
+    bool use_pv_skip = (!causal) && (window < 0) && (pv_skip_thresh_log2 > -50.0f) && (n_bc_iter > 1);
+    for (int bc_step = 0; bc_step < n_bc_iter; ++bc_step) {
+        int bc = use_pv_skip
+            ? (bc_lo + ((bc_step + q_block) % n_bc_iter))
+            : (bc_lo + bc_step);
         int k_base = bc * 64;
         {
             const int4* K4 = (const int4*)(K8 + ((size_t)bh_kv * Sk_pad + k_base) * 128);
-            const int4* V4 = (const int4*)(V8 + ((size_t)bh_kv * num_bc + bc) * 128 * 64);
             #pragma unroll
             for (int p = 0; p < 2; ++p) {
                 int idx = tid + p * 256;
                 int r = idx >> 3;
                 int c16 = idx & 7;
                 *(int4*)(sm_K + r * 144 + c16 * 16) = (k_base + r < Sk) ? K4[r * 8 + c16] : make_int4(0, 0, 0, 0);
-                int vd = idx >> 2;
-                int vk16 = idx & 3;
-                *(int4*)(sm_V + vd * 80 + vk16 * 16) = V4[idx];
+            }
+            if (!use_pv_skip) {
+                const int4* V4 = (const int4*)(V8 + ((size_t)bh_kv * num_bc + bc) * 128 * 64);
+                #pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    int idx = tid + p * 256;
+                    int vd = idx >> 2;
+                    int vk16 = idx & 3;
+                    *(int4*)(sm_V + vd * 80 + vk16 * 16) = V4[idx];
+                }
+                if (tid < 128) sm_vscale[tid] = Vs[((size_t)bh_kv * num_bc + bc) * 128 + tid];
             }
             if (tid < 64) sm_kscale[tid] = (k_base + tid < Sk) ? Ks[(size_t)bh_kv * Sk + k_base + tid] : 0.0f;
-            if (tid < 128) sm_vscale[tid] = Vs[((size_t)bh_kv * num_bc + bc) * 128 + tid];
         }
         __syncthreads();
 
@@ -2827,45 +2839,114 @@ flash_attn_dp4a_d128(
         float alphas[4];
         const bool fast_full = (!causal) && (window < 0) && (q_base + 63 < Sq) && (k_base + 63 < Sk);
         if (fast_full) {
-            #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                int sm_row = warp * 8 + ty + r * 2;
-                float sc_r = q_sc[r];
-                float sv[4];
-                float rm = NEG_INF;
+            if (use_pv_skip) {
+                int local_keep = 0;
+                float rms[4];
                 #pragma unroll
-                for (int c = 0; c < 4; ++c) {
-                    float val = (float)s_acc[r][c] * sc_r * sm_kscale[tx + c * 16];
-                    sv[c] = val;
-                    rm = fmaxf(rm, val);
+                for (int r = 0; r < 4; ++r) {
+                    float sc_r = q_sc[r];
+                    float rm = NEG_INF;
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        float val = (float)s_acc[r][c] * sc_r * sm_kscale[tx + c * 16];
+                        rm = fmaxf(rm, val);
+                    }
+                    rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 8));
+                    rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 4));
+                    rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 2));
+                    rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 1));
+                    rms[r] = rm;
+                    if (m_run[r] == NEG_INF || (rm - m_run[r]) >= pv_skip_thresh_log2) local_keep = 1;
                 }
-                rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 8));
-                rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 4));
-                rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 2));
-                rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 1));
-                float m_old = m_run[r];
-                float m_new = fmaxf(m_old, rm);
-                float alpha = (m_old == NEG_INF) ? 0.0f : fa_ex2_approx(m_old - m_new);
-                alphas[r] = alpha;
-                m_run[r] = m_new;
-                float p_max = fa_ex2_approx(rm - m_new);
-                float p_sc = fmaxf(p_max * (1.0f / 127.0f), 1e-30f);
-                float p_inv = (p_max > 0.0f) ? (127.0f / p_max) : 0.0f;
-                if (tx == 0) sm_pscale[sm_row] = p_sc;
-                float lp = 0.0f;
+                if (__syncthreads_or(local_keep) == 0) {
+                    continue;
+                }
+                // Lazy V load only for kept tiles!
+                const int4* V4 = (const int4*)(V8 + ((size_t)bh_kv * num_bc + bc) * 128 * 64);
                 #pragma unroll
-                for (int c = 0; c < 4; ++c) {
-                    float pv = fa_ex2_approx(sv[c] - m_new);
-                    lp += pv;
-                    sm_P[sm_row * 80 + tx + c * 16] = (signed char)max(0, min(127, __float2int_rn(pv * p_inv)));
+                for (int p = 0; p < 2; ++p) {
+                    int idx = tid + p * 256;
+                    *(int4*)(sm_V + (idx >> 2) * 80 + (idx & 3) * 16) = V4[idx];
                 }
-                lp += __shfl_xor_sync(0xffffffff, lp, 8);
-                lp += __shfl_xor_sync(0xffffffff, lp, 4);
-                lp += __shfl_xor_sync(0xffffffff, lp, 2);
-                lp += __shfl_xor_sync(0xffffffff, lp, 1);
-                l_run[r] = l_run[r] * alpha + lp;
+                if (tid < 128) sm_vscale[tid] = Vs[((size_t)bh_kv * num_bc + bc) * 128 + tid];
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    int sm_row = warp * 8 + ty + r * 2;
+                    float rm = rms[r];
+                    float m_old = m_run[r];
+                    float m_new = fmaxf(m_old, rm);
+                    float alpha = (m_old == NEG_INF) ? 0.0f : fa_ex2_approx(m_old - m_new);
+                    alphas[r] = alpha;
+                    m_run[r] = m_new;
+                    float p_max = fa_ex2_approx(rm - m_new);
+                    float p_sc = fmaxf(p_max * (1.0f / 127.0f), 1e-30f);
+                    float p_inv = (p_max > 0.0f) ? (127.0f / p_max) : 0.0f;
+                    if (tx == 0) sm_pscale[sm_row] = p_sc;
+                    float sc_r = q_sc[r];
+                    float lp = 0.0f;
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        float sv_c = (float)s_acc[r][c] * sc_r * sm_kscale[tx + c * 16];
+                        float pv = fa_ex2_approx(sv_c - m_new);
+                        lp += pv;
+                        sm_P[sm_row * 80 + tx + c * 16] = (signed char)max(0, min(127, __float2int_rn(pv * p_inv)));
+                    }
+                    lp += __shfl_xor_sync(0xffffffff, lp, 8);
+                    lp += __shfl_xor_sync(0xffffffff, lp, 4);
+                    lp += __shfl_xor_sync(0xffffffff, lp, 2);
+                    lp += __shfl_xor_sync(0xffffffff, lp, 1);
+                    l_run[r] = l_run[r] * alpha + lp;
+                }
+            } else {
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    int sm_row = warp * 8 + ty + r * 2;
+                    float sc_r = q_sc[r];
+                    float sv[4];
+                    float rm = NEG_INF;
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        float val = (float)s_acc[r][c] * sc_r * sm_kscale[tx + c * 16];
+                        sv[c] = val;
+                        rm = fmaxf(rm, val);
+                    }
+                    rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 8));
+                    rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 4));
+                    rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 2));
+                    rm = fmaxf(rm, __shfl_xor_sync(0xffffffff, rm, 1));
+                    float m_old = m_run[r];
+                    float m_new = fmaxf(m_old, rm);
+                    float alpha = (m_old == NEG_INF) ? 0.0f : fa_ex2_approx(m_old - m_new);
+                    alphas[r] = alpha;
+                    m_run[r] = m_new;
+                    float p_max = fa_ex2_approx(rm - m_new);
+                    float p_sc = fmaxf(p_max * (1.0f / 127.0f), 1e-30f);
+                    float p_inv = (p_max > 0.0f) ? (127.0f / p_max) : 0.0f;
+                    if (tx == 0) sm_pscale[sm_row] = p_sc;
+                    float lp = 0.0f;
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        float pv = fa_ex2_approx(sv[c] - m_new);
+                        lp += pv;
+                        sm_P[sm_row * 80 + tx + c * 16] = (signed char)max(0, min(127, __float2int_rn(pv * p_inv)));
+                    }
+                    lp += __shfl_xor_sync(0xffffffff, lp, 8);
+                    lp += __shfl_xor_sync(0xffffffff, lp, 4);
+                    lp += __shfl_xor_sync(0xffffffff, lp, 2);
+                    lp += __shfl_xor_sync(0xffffffff, lp, 1);
+                    l_run[r] = l_run[r] * alpha + lp;
+                }
             }
         } else {
+            if (use_pv_skip) {
+                const int4* V4 = (const int4*)(V8 + ((size_t)bh_kv * num_bc + bc) * 128 * 64);
+                #pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    int idx = tid + p * 256;
+                    *(int4*)(sm_V + (idx >> 2) * 80 + (idx & 3) * 16) = V4[idx];
+                }
+                if (tid < 128) sm_vscale[tid] = Vs[((size_t)bh_kv * num_bc + bc) * 128 + tid];
+            }
             #pragma unroll
             for (int r = 0; r < 4; ++r) {
                 int sm_row = warp * 8 + ty + r * 2;
@@ -7159,12 +7240,20 @@ pub fn flash_attn_dp4a_d128_lse(
         let win_l = window.map(|w| w as i64).unwrap_or(-1i64);
         let (qg_l, kg_l) = (q_global_offset as i64, k_global_offset as i64);
 
+        let pv_skip_log2: f32 = std::env::var("H3_FA_PV_SKIP").ok().and_then(|v| {
+            match v.trim() {
+                "0" | "false" | "off" | "" => Some(-100.0f32),
+                "1" | "true" | "on" => Some(-8.0f32),
+                x => x.parse::<f32>().ok(),
+            }
+        }).unwrap_or(-100.0f32);
         let mut bf = f_fa.builder();
         bf.arg(&qi8p).arg(&qscp).arg(&qbp)
           .arg(&ki8p).arg(&kscp).arg(&vi8p).arg(&vscp)
           .arg(&op).arg(&lp)
           .arg(&bi).arg(&hqi).arg(&hkvi).arg(&sqi).arg(&ski).arg(&sqpi).arg(&skpi).arg(&nbci)
-          .arg(&scale_log2).arg(&causal_i).arg(&cs_l).arg(&win_l).arg(&qg_l).arg(&kg_l);
+          .arg(&scale_log2).arg(&causal_i).arg(&cs_l).arg(&win_l).arg(&qg_l).arg(&kg_l)
+          .arg(&pv_skip_log2);
         unsafe { bf.launch(LaunchConfig { grid_dim: (sq.div_ceil(64).max(1) as u32, bh_q as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.w()?;
     }
 
