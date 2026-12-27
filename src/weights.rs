@@ -836,6 +836,8 @@ pub struct QLinear {
     pub loras: Vec<LoraDelta>,
     /// Output rows reordered to (gate, up) pairs: `[g0, u0, g1, u1, ...]` (fused swiglu GEMM).
     pub interleaved: bool,
+    /// Resident sm_61 INT8 weight already transposed in-place `[N, K]` -> `[K, N]` for OP_N,OP_N dp4a GEMM.
+    pub kn_pretransposed: bool,
 }
 
 /// Normalized regular Hadamard matrix (ConvRot): Kronecker powers of the 4x4 regular Hadamard.
@@ -1010,6 +1012,7 @@ impl QLinear {
             in_features,
             loras: vec![],
             interleaved: false,
+            kn_pretransposed: false,
         })
     }
 
@@ -1339,7 +1342,7 @@ impl QLinear {
     /// Reorder a gate/up projection's output rows into pairs so `swiglu` fuses into the int8 GEMM.
     /// Weights streamed from disk are left as they are.
     pub fn interleave_swiglu(&mut self) -> Result<()> {
-        if self.interleaved || matches!(self.weight, Held::File { .. }) || !matches!(self.fmt, QFormat::Int8 { .. }) {
+        if self.kn_pretransposed || self.interleaved || matches!(self.weight, Held::File { .. }) || !matches!(self.fmt, QFormat::Int8 { .. }) {
             return Ok(());
         }
         let w = match &self.weight {
@@ -1459,6 +1462,30 @@ pub enum Prepared {
 }
 
 impl QLinear {
+    /// One-time in-place transpose of a resident sm_61 QFormat::Int8 weight from `[N, K]` to `[K, N]`
+    /// so subsequent GEMMs use `cublasGemmEx` `OP_N,OP_N` (bit-exact `cos=1.000000`, zero extra VRAM).
+    pub fn maybe_pretranspose_i8_kn(&mut self, dev: &Device, dtype: DType) -> Result<bool> {
+        if self.kn_pretransposed || !self.loras.is_empty() || self.interleaved || !dev.is_cuda() || !int8_enabled() {
+            return Ok(false);
+        }
+        let arch_cc = crate::attn8::arch_of_device(dev).map(|(_, cc)| cc).unwrap_or(0);
+        let allow_f16_dp4a = std::env::var("H3_VAE_F16_DP4A").map(|v| v != "0").unwrap_or(true);
+        if !(61..80).contains(&arch_cc) || !(dtype == DType::F32 || (allow_f16_dp4a && dtype == DType::F16)) {
+            return Ok(false);
+        }
+        if !matches!(self.fmt, QFormat::Int8 { .. }) || self.in_features % 4 != 0 || self.out_features % 4 != 0 {
+            return Ok(false);
+        }
+        let w = self.weight.get(dev)?;
+        if w.dtype() != DType::U8 || w.rank() != 2 || w.dims2()? != (self.out_features, self.in_features) {
+            return Ok(false);
+        }
+        let w_kn = kernels::transpose_i8_nk_to_kn(&w, self.out_features, self.in_features)?;
+        self.weight = Held::from_tensor(w_kn);
+        self.kn_pretransposed = true;
+        Ok(true)
+    }
+
     pub fn prepare_slot(&self, slot: usize, raw: Raw, dev: &Device, dtype: DType) -> Result<Prepared> {
         let arch_cc = crate::attn8::arch_of_device(dev).map(|(_, cc)| cc).unwrap_or(0);
         if arch_cc < 80 && dev.is_cuda() && w4a4_sm61_experimental() {
@@ -1504,6 +1531,9 @@ impl QLinear {
                 );
             }
         }
+        if self.kn_pretransposed && !(int8_enabled() && dev.is_cuda() && !is_ampere && is_dp4a_int8) {
+            anyhow::bail!("QLinear weight is KN-pretransposed for sm_61 dp4a INT8, cannot use NK/dequant path (int8={}, is_ampere={is_ampere}, is_dp4a_int8={is_dp4a_int8}, dtype={dtype:?})", int8_enabled());
+        }
         Ok(match &self.fmt {
             QFormat::AmpereW4A4Preswizzled { .. } if dev.is_cuda() && is_ampere => Prepared::W4A4(raw),
             QFormat::AmpereW4A4Preswizzled { .. } if dev.is_cuda() && !is_ampere && w4a4_sm61_experimental() => {
@@ -1524,7 +1554,11 @@ impl QLinear {
                         eprintln!("[weights] sm_{arch_cc} int8 backend: cublasGemmEx __dp4a (CUDA_R_8I -> CUDA_R_32I, F32 epilogue) active (override H3_INT8=0)");
                     });
                 }
-                Prepared::Int8(raw)
+                if self.kn_pretransposed && !is_ampere && is_dp4a_int8 {
+                    Prepared::Int8Kn(raw)
+                } else {
+                    Prepared::Int8(raw)
+                }
             }
             QFormat::GgufQuant { gtype: GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::IQ4XS } if mmq_enabled() && dev.is_cuda() && is_ampere && dtype == DType::BF16 => {
                 Prepared::Mmq(raw)

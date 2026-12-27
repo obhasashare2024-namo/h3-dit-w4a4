@@ -4572,6 +4572,32 @@ extern "C" __global__ void scaled_f16_unpack(
         }
     }
 }
+
+extern "C" __global__ void transpose_i8_nk_to_kn(
+    const unsigned char* __restrict__ src,
+    unsigned char* __restrict__ dst,
+    int n,
+    int k
+) {
+    __shared__ unsigned char tile[32][33];
+    int x = blockIdx.x * 32 + threadIdx.x;
+    int y = blockIdx.y * 32 + threadIdx.y;
+    #pragma unroll
+    for (int j = 0; j < 32; j += 8) {
+        if (x < k && (y + j) < n) {
+            tile[threadIdx.y + j][threadIdx.x] = src[(long long)(y + j) * k + x];
+        }
+    }
+    __syncthreads();
+    int ox = blockIdx.y * 32 + threadIdx.x;
+    int oy = blockIdx.x * 32 + threadIdx.y;
+    #pragma unroll
+    for (int j = 0; j < 32; j += 8) {
+        if (ox < n && (oy + j) < k) {
+            dst[(long long)(oy + j) * n + ox] = tile[threadIdx.x][threadIdx.y + j];
+        }
+    }
+}
 "#;
 
 
@@ -4897,6 +4923,37 @@ pub fn unswizzle_ampere_w4a4_to_i8_into(
     k: usize,
 ) -> Result<(Tensor, Tensor)> {
     unswizzle_ampere_w4a4_to_i8_slot(0, b_preswizzled, s_grp, n, k)
+}
+
+/// Transpose row-major INT8 (stored as U8) weight `[N, K]` -> `[K, N]` once for sm_61 OP_N,OP_N dp4a GEMM.
+pub fn transpose_i8_nk_to_kn(w: &Tensor, n: usize, k: usize) -> Result<Tensor> {
+    use candle_core::cuda_backend::cudarc::driver::{DevicePtr, LaunchConfig, PushKernelArg};
+    let w = w.contiguous()?;
+    if w.dtype() != DType::U8 || w.elem_count() != n * k {
+        candle_core::bail!("transpose_i8_nk_to_kn: expected U8 with {n}*{k} elems, got {:?} {}", w.dtype(), w.elem_count());
+    }
+    let (storage, layout) = w.storage_and_layout();
+    let Storage::Cuda(ws) = &*storage else {
+        candle_core::bail!("transpose_i8_nk_to_kn requires CUDA tensor");
+    };
+    let dev = ws.device().clone();
+    let stream = dev.cuda_stream();
+    let out = unsafe { dev.alloc::<u8>(n * k)? };
+    let func = dev.get_or_load_custom_func("transpose_i8_nk_to_kn", MODULE, ptx_for(&dev)?)?;
+    let wp = dev_ptr(ws, layout)?;
+    let (op, _g) = out.device_ptr(&stream);
+    let (ni, ki) = (n as i32, k as i32);
+    let mut b = func.builder();
+    b.arg(&wp).arg(&op).arg(&ni).arg(&ki);
+    let cfg = LaunchConfig {
+        grid_dim: (k.div_ceil(32) as u32, n.div_ceil(32) as u32, 1),
+        block_dim: (32, 8, 1),
+        shared_mem_bytes: 0,
+    };
+    unsafe { b.launch(cfg) }.w()?;
+    drop(_g);
+    let s = candle_core::CudaStorage::wrap_cuda_slice(out, dev);
+    Ok(Tensor::from((candle_core::Storage::Cuda(s), (k, n))))
 }
 
 pub fn w4a4_opnn_enabled() -> bool {
@@ -8882,4 +8939,30 @@ mod quant_telemetry_tests {
         assert!(sw_max == 0.0, "TN vs NN swiglu must be bit-exact, got {sw_max}");
         Ok(())
     }
+}
+
+#[test]
+fn test_transpose_i8_nk_to_kn_parity() -> Result<()> {
+    let dev = candle_core::Device::new_cuda(0)?;
+    let (m, n, k) = (17usize, 264usize, 132usize);
+    let w_vec: Vec<u8> = (0..(n * k)).map(|i| (((i * 37 + 13) % 121) as i8 - 60) as u8).collect();
+    let x_vec: Vec<f32> = (0..(m * k)).map(|i| ((i * 17 + 5) % 97) as f32 * 0.01 - 0.48).collect();
+    let s_vec: Vec<f32> = (0..n).map(|i| 0.005 + (i % 13) as f32 * 0.001).collect();
+    let w_nk = Tensor::from_vec(w_vec, (n, k), &dev)?;
+    let x = Tensor::from_vec(x_vec, (m, k), &dev)?;
+    let s = Tensor::from_vec(s_vec, (n,), &dev)?;
+    let w_kn = transpose_i8_nk_to_kn(&w_nk, n, k)?;
+    assert_eq!(w_kn.dims2()?, (k, n));
+    let ref_y = int8_linear_ex_opt(&x, &w_nk, &s, None, DType::F32, false, false, false)?.flatten_all()?.to_vec1::<f32>()?;
+    let kn_y = int8_linear_ex_opt(&x, &w_kn, &s, None, DType::F32, false, false, true)?.flatten_all()?.to_vec1::<f32>()?;
+    let max_abs = ref_y.iter().zip(&kn_y).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    eprintln!("TRANSPOSE_I8_KN_PARITY max_abs={max_abs:.6e}");
+    assert_eq!(max_abs, 0.0);
+    // Also verify fused swiglu split parity
+    let ref_sw = int8_linear_ex_opt(&x, &w_nk, &s, None, DType::F32, true, false, false)?.flatten_all()?.to_vec1::<f32>()?;
+    let kn_sw = int8_linear_ex_opt(&x, &w_kn, &s, None, DType::F32, true, false, true)?.flatten_all()?.to_vec1::<f32>()?;
+    let max_abs_sw = ref_sw.iter().zip(&kn_sw).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    eprintln!("TRANSPOSE_I8_KN_SWIGLU_PARITY max_abs={max_abs_sw:.6e}");
+    assert_eq!(max_abs_sw, 0.0);
+    Ok(())
 }

@@ -88,7 +88,14 @@ impl H3VideoVae {
             let mut blocks = vec![];
             for i in 0..n_layers {
                 let p = format!("decoder.transformer_blocks.{i}");
-                let q = |n: &str| QLinear::load(&f, &format!("{p}.{n}"), place, dev, dtype);
+                let vae_kn = mem.vae_resident && std::env::var("H3_VAE_INT8_KN").map(|v| v != "0").unwrap_or(true);
+                let q = |n: &str| -> Result<QLinear> {
+                    let mut ql = QLinear::load(&f, &format!("{p}.{n}"), place, dev, dtype)?;
+                    if vae_kn {
+                        let _ = ql.maybe_pretranspose_i8_kn(dev, dtype)?;
+                    }
+                    Ok(ql)
+                };
                 blocks.push(DecBlock {
                     norm1: ld(&format!("{p}.norm1.weight"))?,
                     norm2: ld(&format!("{p}.norm2.weight"))?,
@@ -116,10 +123,12 @@ impl H3VideoVae {
         };
         let enc = if f.has("encoder.conv_in.weight") { Some(load_encoder(&f, dev)?) } else { None };
         let stats = |n: &str, def_val: f32| -> Result<Tensor> { if f.has(n) { Ok(f.load_as(n, dev, DType::F32)?.reshape((1, 24, 1, 1, 1))?) } else { Ok(Tensor::full(def_val, (1, 24, 1, 1, 1), dev)?) } };
+        let kn_cnt = dec.as_ref().map(|d| d.blocks.iter().filter(|b| b.w1.kn_pretransposed).count()).unwrap_or(0);
         log::info(&format!(
-            "video VAE: decoder {n_layers} layers ({:?}, {}), encoder {}",
+            "video VAE: decoder {n_layers} layers ({:?}, {}, int8_kn={kn_cnt}/{n_layers}, tile={}), encoder {}",
             dtype,
             if mem.vae_resident { "resident" } else { "streamed" },
+            tile_px(),
             enc.is_some()
         ));
         Ok(Self { dev: dev.clone(), dtype, tile_batch: mem.vae_tile_batch.max(1), dec, enc, mean: stats("latents_mean", 0.0)?, std: stats("latents_std", 1.0)? })
@@ -452,18 +461,28 @@ fn half_round(v: f32, dt: DType) -> f32 {
     }
 }
 
+pub fn tile_px() -> usize {
+    std::env::var("H3_VAE_TILE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        // Cap at 288: 384 causes severe RoPE extrapolation artifacts on ViT3D (PSNR 27.98dB, flicker +50%).
+        .map(|v| v.clamp(128, 288) & !(RATIO - 1))
+        .unwrap_or(TILE)
+}
+
 pub fn split_tiles(len: usize) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
-    if TILE >= len {
+    let tile = tile_px();
+    if tile >= len {
         return (vec![0], vec![len], vec![]);
     }
     let omin = std::env::var("H3_VAE_TILE_OVERLAP_MIN")
         .ok().and_then(|v| v.parse::<usize>().ok())
         .map(|v| v.clamp(16, 128) & !15)
         .unwrap_or(TILE_OVERLAP_MIN);
-    let mut n = len.div_ceil(TILE);
+    let mut n = len.div_ceil(tile);
     let (mut overlaps, remaining) = loop {
         let ov = vec![omin; n - 1];
-        let r = (TILE * n) as i64 - ov.iter().sum::<usize>() as i64 - len as i64;
+        let r = (tile * n) as i64 - ov.iter().sum::<usize>() as i64 - len as i64;
         if r < 0 {
             n += 1;
         } else {
@@ -476,9 +495,9 @@ pub fn split_tiles(len: usize) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
     let mut idx = vec![0];
     for o in overlaps.iter().take(n - 1) {
         let last = *idx.last().unwrap();
-        idx.push(last + TILE - o);
+        idx.push(last + tile - o);
     }
-    (idx, vec![TILE; n], overlaps)
+    (idx, vec![tile; n], overlaps)
 }
 
 fn decode_temporal_chunks(z_len: usize) -> (usize, usize) {
